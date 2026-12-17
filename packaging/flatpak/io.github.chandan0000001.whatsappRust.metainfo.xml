@@ -19,12 +19,13 @@
   <launchable type="desktop-id">io.github.chandan0000001.whatsappRust.desktop</launchable>
   <url type="homepage">https://github.com/chandan0000001/whatsappRust/</url>
   <url type="bugtracker">https://github.com/chandan0000001/whatsappRust/issues</url>
-  <url type="help">https://github.com/chandan0000001/whatsappRust/getting-started/</url>
+  <!-- No fork help site is published (docs/CNAME is upstream's zapfast.rocks),
+       so there is no help URL: the old .../getting-started/ path 404s. -->
   <url type="vcs-browser">https://github.com/chandan0000001/whatsappRust</url>
   <screenshots>
     <screenshot type="default">
       <caption>A conversation with pictures, voice messages and replies</caption>
-      <image>https://raw.githubusercontent.com/crmne/whatsappRust/main/docs/screenshot.png</image>
+      <image>https://raw.githubusercontent.com/chandan0000001/whatsappRust/main/docs/screenshot.png</image>
     </screenshot>
   </screenshots>
   <content_rating type="oars-1.1"><content_attribute id="social-chat">intense</content_attribute></content_rating>

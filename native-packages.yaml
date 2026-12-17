@@ -45,8 +45,8 @@ nfpm:
     dst: "/usr/share/doc/whatsappRust/README.md"
     file_info:
       mode: 420
-  - src: "@PAYLOAD@/whatsappRust-v@VERSION@-@TARGET@/packaging/applications/whatsappRust.desktop"
-    dst: "/usr/share/applications/whatsappRust.desktop"
+  - src: "@PAYLOAD@/whatsappRust-v@VERSION@-@TARGET@/packaging/applications/io.github.chandan0000001.whatsappRust.desktop"
+    dst: "/usr/share/applications/io.github.chandan0000001.whatsappRust.desktop"
     file_info:
       mode: 420
   - src: "@PAYLOAD@/whatsappRust-v@VERSION@-@TARGET@/packaging/icons/whatsappRust.svg"
@@ -186,7 +186,7 @@ targets:
       local: dist/whatsappRust-v@VERSION@-aarch64-unknown-linux-gnu.tar.gz
       release_asset: whatsappRust-v@VERSION@-aarch64-unknown-linux-gnu.tar.gz
 release:
-  repository: crmne/whatsappRust
+  repository: chandan0000001/whatsappRust
   checksums: checksums.txt
   prereleases: true
 assets:
@@ -205,7 +205,7 @@ assets:
     checksummed: false
     local: dist/whatsappRust-@VERSION@.tar.gz
 templates:
-  homebrew/whatsappRust.rb: packaging/homebrew/whatsappRust.rb.in
+  homebrew/whatsapprust.rb: packaging/homebrew/whatsappRust.rb.in
   arch/whatsappRust/PKGBUILD: packaging/arch/whatsappRust/PKGBUILD.in
   arch/whatsappRust/whatsappRust.install: packaging/arch/whatsappRust.install
   arch/whatsappRust-bin/PKGBUILD: packaging/arch/whatsappRust-bin/PKGBUILD.in
@@ -219,8 +219,9 @@ repositories:
     branch: main
     package_path: Casks
     files:
-      homebrew/whatsappRust.rb: Casks/whatsappRust.rb
-    version_file: Casks/whatsappRust.rb
+      # Homebrew cask tokens are lowercase; the app bundle stays whatsappRust.app.
+      homebrew/whatsapprust.rb: Casks/whatsapprust.rb
+    version_file: Casks/whatsapprust.rb
     version_pattern: 'version "([^"]+)"'
     publish: push
   aur-source:

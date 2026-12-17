@@ -36,8 +36,8 @@ package() {
   install -Dm644 "${dir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm644 "${dir}/THIRD-PARTY-NOTICES.md" "${pkgdir}/usr/share/licenses/${pkgname}/THIRD-PARTY-NOTICES.md"
   install -Dm644 "${dir}/README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
-  install -Dm644 "${dir}/packaging/applications/whatsappRust.desktop" \
-    "${pkgdir}/usr/share/applications/whatsappRust.desktop"
+  install -Dm644 "${dir}/packaging/applications/io.github.chandan0000001.whatsappRust.desktop" \
+    "${pkgdir}/usr/share/applications/io.github.chandan0000001.whatsappRust.desktop"
   install -Dm644 "${dir}/packaging/icons/whatsappRust.svg" \
     "${pkgdir}/usr/share/icons/hicolor/scalable/apps/whatsappRust.svg"
   # Releases predating theme integration remain valid packaging inputs.

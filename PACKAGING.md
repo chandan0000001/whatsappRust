@@ -142,8 +142,8 @@ recipe generation to the Linux packaging job after release assets exist.
 ## Windows installer
 
 Windows releases ship the portable zip and a per-user Windows Installer
-package, `zapfast-vX.Y.Z-<target>.msi`, built by native-packages from
-`packaging/windows/zapfast.wxs` (`packaging/windows/msi.rb`). Releases up to
+package, `whatsappRust-vX.Y.Z-<target>.msi`, built by native-packages from
+`packaging/windows/whatsappRust.wxs` (`packaging/windows/msi.rb`). Releases up to
 0.20.1 also shipped an Inno Setup program (`-setup.exe`); it is gone, because
 the package is the one winget's manifests install, and the one signed and tested.
 
@@ -154,27 +154,27 @@ outside the program folder. ZapFast 0.20.0 and later update to the package by
 themselves (the updater prefers the `.msi`). Older versions look for a
 `-setup.exe` that new releases no longer have, so they stop finding updates;
 their users download the `.msi` once (`docs/_guide/download.md` says so).
-`packaging/windows/zapfast.iss` stays only so `test-installer.ps1` can make an
+`packaging/windows/whatsappRust.iss` stays only so `test-installer.ps1` can make an
 Inno install for the package to take over.
 
 The package also registers the `whatsapp:` link scheme for the user, under
-`HKCU\Software\Classes`, as `zapfast.desktop` declares it on Linux: a link
-runs `zapfast.exe` with the link. When another program already registered
+`HKCU\Software\Classes`, as `io.github.chandan0000001.whatsappRust.desktop` declares it on Linux: a link
+runs `whatsappRust.exe` with the link. When another program already registered
 `whatsapp:`, with a `whatsapp\shell\open\command` or a default verb of its
 own under `whatsapp\shell`, for the user or the whole machine, the package
 leaves the links to it; a registration that is exactly the command the
 replaced install wrote is renewed. Windows Installer removes these values by
 name on uninstall and when an update replaces the package, so a program that
 registered `whatsapp:` after ZapFast loses its registration then. `wa:`, which
-`zapfast.desktop` also declares, is left out because ZapFast does not read
+`io.github.chandan0000001.whatsappRust.desktop` also declares, is left out because ZapFast does not read
 `wa:` links.
 
 ## Windows signing
 
-Tag releases sign `zapfast.exe` and the MSI with Azure Artifact Signing, as
+Tag releases sign `whatsappRust.exe` and the MSI with Azure Artifact Signing, as
 **PlentyLabs UG (haftungsbeschränkt) & Co. KG**, through native-packages:
 `windows.signing` in `native-packages.yaml` turns it on,
-`native-packages sign-windows` signs `zapfast.exe` before the zip and the MSI
+`native-packages sign-windows` signs `whatsappRust.exe` before the zip and the MSI
 pack it, and `native-packages build` signs the MSI before recording its
 checksum. Each
 signature is SHA-256 Authenticode with Microsoft's RFC 3161 timestamp, checked
@@ -206,7 +206,7 @@ with this identity.
 
 ## Flatpak
 
-`packaging/flatpak/rocks.zapfast.ZapFast.yml` builds from source, with offline Cargo
+`packaging/flatpak/io.github.chandan0000001.whatsappRust.yml` builds from source, with offline Cargo
 sources generated from the selected revision's lockfile. The adjacent bundle
 manifest reuses the Linux release binary, as in Spotifast. Both grant Wayland/X11,
 GPU, audio, network, keyring and tray access; attachments chosen by the user use
@@ -217,7 +217,7 @@ Generate a pinned Flathub checkout (Python needs `aiohttp`, `tomlkit` and `PyYAM
 
 ```sh
 packaging/flatpak/flathub.sh vX.Y.Z /path/to/flathub-checkout
-flatpak-builder --user --install --force-clean build-dir /path/to/flathub-checkout/rocks.zapfast.ZapFast.yml
+flatpak-builder --user --install --force-clean build-dir /path/to/flathub-checkout/io.github.chandan0000001.whatsappRust.yml
 ```
 
 Flathub submission/review is a separate publication step; the manifest alone does
@@ -231,7 +231,7 @@ in `checksums.txt`. No existing release files are replaced by this change.
 
 ## openSUSE OBS
 
-`packaging/rpm/zapfast.spec` builds ZapFast from its release source for the
+`packaging/rpm/whatsappRust.spec` builds whatsappRust from its release source for the
 `home:paolino` OBS project. Fill in `@VERSION@` and `@DATE@` (in RPM changelog
 form, such as `Tue Nov 03 2026`), then build a source RPM and submit it. Cargo
 fetches the locked dependencies during the build, so the OBS package needs
@@ -239,8 +239,8 @@ network access during builds.
 
 ```sh
 sed -e "s/@VERSION@/X.Y.Z/g" -e "s/@DATE@/$(LC_ALL=C date '+%a %b %d %Y')/" \
-  packaging/rpm/zapfast.spec > zapfast.spec
-spectool -g -R zapfast.spec && rpmbuild -bs zapfast.spec
+  packaging/rpm/whatsappRust.spec > whatsappRust.spec
+spectool -g -R whatsappRust.spec && rpmbuild -bs whatsappRust.spec
 ```
 
 Fedora users install ZapFast from the RPM repository at `https://pkgs.plenty.is`
@@ -248,54 +248,12 @@ Fedora users install ZapFast from the RPM repository at `https://pkgs.plenty.is`
 
 ## Fedora COPR bridge
 
-The [paolino/zapfast](https://copr.fedorainfracloud.org/coprs/paolino/zapfast/)
-COPR is retired; its last regular build was 0.21.3. One more build, 0.22.1,
-moves its users to `pkgs.plenty.is` on their next `dnf upgrade`. The same spec
-makes it: on Fedora only (`%if 0%{?fedora}`) it adds a `%post` scriptlet,
-`packaging/rpm/copr-bridge.sh`, which
-
-- writes `/etc/yum.repos.d/plenty.repo` and
-  `/etc/pki/rpm-gpg/RPM-GPG-KEY-plenty` exactly as the installer's dnf branch
-  does (`repo_gpgcheck=1`, `gpgkey=` the local key), from text bundled in the
-  script, never from the network;
-- never replaces either file, so a system where the installer ran stays as it
-  is, and adds nothing when another key holds that name;
-- sets `enabled=0` in the COPR's repository file
-  (`_copr:copr.fedorainfracloud.org:paolino:zapfast.repo`, or the older
-  `_copr_paolino-zapfast.repo`), leaving the file in place;
-- never fails the transaction, changes nothing when run again, and does
-  nothing on erase.
-
-The package does not own those files, as the `pkgs.plenty.is` build does not:
-rpm would erase them when that build replaces this one. On Fedora the spec's
-release is `0.1`, below that build's `1`, so `pkgs.plenty.is`'s 0.22.1 replaces
-the bridge as soon as it is published. openSUSE builds are unchanged.
-`packaging/rpm/test-copr-bridge.sh` checks the bundled key's fingerprint and
-runs the scriptlet's cases as root in a throwaway Fedora container:
-
-```sh
-docker run --rm -v "$PWD:/src:ro" fedora:44 sh /src/packaging/rpm/test-copr-bridge.sh
-```
-
-Submitting needs a COPR API token in `~/.config/copr` (also in 1Password as
-"Fedora COPR API"; it lasts 180 days from the COPR API page). `copr-cli` is not
-packaged for Arch, so build the source RPM and submit it from a Fedora
-container with the config mounted read-only, from the `v0.22.1` tag:
-
-```sh
-git fetch origin tag v0.22.1
-git archive --format=tar.gz --prefix=zapfast-0.22.1/ -o zapfast-0.22.1.tar.gz v0.22.1
-docker run --rm -v "$HOME/.config/copr:/root/.config/copr:ro" -v "$PWD:/work" -w /work fedora:44 sh -ec '
-  dnf -y -q install rpm-build copr-cli
-  tar -xzOf zapfast-0.22.1.tar.gz zapfast-0.22.1/packaging/rpm/zapfast.spec |
-    sed -e "s/@VERSION@/0.22.1/g" -e "s/@DATE@/$(LC_ALL=C date "+%a %b %d %Y")/" > zapfast.spec
-  rpmbuild -bs --define "_sourcedir $PWD" --define "_srcrpmdir $PWD" zapfast.spec
-  copr-cli build paolino/zapfast zapfast-0.22.1-0.1.fc44.src.rpm'
-```
-
-`git archive` makes the tag's tree that `Source0` names, without a download.
-The COPR project keeps network access on for builds, since Cargo fetches the
-locked dependencies.
+None on this fork. Upstream's section described a bridge scriptlet
+(`packaging/rpm/copr-bridge.sh`) that moved its retired COPR's users to
+`pkgs.plenty.is`; the fork deleted that script and its test, has no COPR,
+and publishes no `pkgs.plenty.is` build, so `whatsappRust.spec` carries no
+`%post -f` scriptlet and no Fedora release-number branch. Do not re-add a
+bridge reference without a fork COPR and a fork repository to bridge to.
 
 ## winget
 

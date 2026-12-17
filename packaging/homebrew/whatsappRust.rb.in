@@ -1,4 +1,4 @@
-cask "whatsappRust" do
+cask "whatsapprust" do
   version "@VERSION@"
   sha256 "@MACOS_SHA256@"
 
