@@ -4918,6 +4918,17 @@ impl App {
                 // around it changed. The viewer marks what it shows as it
                 // draws it, so a post that moved into its place is marked
                 // only once it is seen.
+                for status in &statuses {
+                    let has_live_file = match &status.content {
+                        Content::Image { media, .. } | Content::Video { media, .. } => {
+                            media.path.as_deref().is_some_and(std::path::Path::is_file)
+                        }
+                        _ => false,
+                    };
+                    if has_live_file || status.download_failed {
+                        self.status_videos_asked.remove(&status.id);
+                    }
+                }
                 let shown = self.shown_status_id();
                 self.statuses = statuses;
                 self.statuses_loaded = true;
@@ -10257,11 +10268,38 @@ impl App {
                 });
             }
             Action::RetryStatusMedia { id } => {
+                if let Some(status) = self.statuses.iter().find(|status| status.id == id)
+                    && let Content::Image { media, .. } = &status.content
+                    && let Some(path) = &media.path
+                {
+                    crate::image_cache::forget(ctx, &crate::util::image_uri(path));
+                }
                 self.status_videos_asked.insert(id.clone());
                 self.backend.send(Command::FetchStatusMedia { id });
             }
             Action::FetchStatusVideo { id } => {
-                if self.status_videos_asked.insert(id.clone()) {
+                let stale_cached_missing = self
+                    .statuses
+                    .iter()
+                    .find(|status| status.id == id && !status.download_failed)
+                    .is_some_and(|status| match &status.content {
+                        Content::Image { media, .. } | Content::Video { media, .. } => {
+                            media.path.as_deref().is_some_and(|path| !path.is_file())
+                        }
+                        _ => false,
+                    });
+                if self.status_videos_asked.insert(id.clone()) || stale_cached_missing {
+                    if let Some(status) = self.statuses.iter_mut().find(|status| status.id == id)
+                        && stale_cached_missing
+                        && let Content::Image { media, .. } | Content::Video { media, .. } =
+                            &mut status.content
+                    {
+                        if let Some(old_path) = media.path.take()
+                            && matches!(status.content, Content::Image { .. })
+                        {
+                            crate::image_cache::forget(ctx, &crate::util::image_uri(&old_path));
+                        }
+                    }
                     self.backend.send(Command::FetchStatusMedia { id });
                 }
             }
@@ -32751,6 +32789,105 @@ mod name_tests {
             commands.try_recv().expect("asked again"),
             Command::FetchStatusMedia { .. }
         ));
+    }
+
+    #[test]
+    fn deleted_cached_status_refetches_and_decode_retry_forgets_image_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let cached_path = root.path().join("status-img.jpg");
+        std::fs::write(&cached_path, b"not-a-valid-image").unwrap();
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let ctx = egui::Context::default();
+        let uri = crate::util::image_uri(&cached_path);
+        crate::image_cache::touch(&ctx, &uri);
+        crate::image_cache::sized(&ctx, &uri, 1024);
+
+        let image_status = crate::model::StatusUpdate {
+            id: "img-status".into(),
+            sender: "1@s.whatsapp.net".into(),
+            sender_name: Some("Ada".into()),
+            timestamp: crate::util::now() - 60,
+            from_me: false,
+            content: Content::Image {
+                caption: None,
+                media: crate::model::Media {
+                    mime: "image/jpeg".into(),
+                    size: 17,
+                    width: None,
+                    height: None,
+                    album: None,
+                    path: Some(cached_path.clone()),
+                    state: Default::default(),
+                },
+                motion: None,
+            },
+            background: None,
+            viewed: true,
+            download_failed: false,
+        };
+        app.apply_backend_event(Event::Statuses(vec![image_status]), true);
+
+        // Retry after decode failure clears image_cache entry and fetches again.
+        app.apply(
+            Action::RetryStatusMedia {
+                id: "img-status".into(),
+            },
+            &ctx,
+        );
+        assert!(matches!(
+            commands.try_recv().expect("retry fetch"),
+            Command::FetchStatusMedia { id } if id == "img-status"
+        ));
+        assert_eq!(crate::image_cache::forget_all(&ctx), 0);
+
+        // When cached file later disappears from disk after an earlier live Event::Statuses,
+        // FetchStatusVideo re-fetches once instead of staying stuck in status_videos_asked.
+        app.apply_backend_event(
+            Event::Statuses(vec![crate::model::StatusUpdate {
+                id: "img-status".into(),
+                sender: "1@s.whatsapp.net".into(),
+                sender_name: Some("Ada".into()),
+                timestamp: crate::util::now() - 60,
+                from_me: false,
+                content: Content::Image {
+                    caption: None,
+                    media: crate::model::Media {
+                        mime: "image/jpeg".into(),
+                        size: 17,
+                        width: None,
+                        height: None,
+                        album: None,
+                        path: Some(cached_path.clone()),
+                        state: Default::default(),
+                    },
+                    motion: None,
+                },
+                background: None,
+                viewed: true,
+                download_failed: false,
+            }]),
+            true,
+        );
+        std::fs::remove_file(&cached_path).unwrap();
+        app.apply(
+            Action::FetchStatusVideo {
+                id: "img-status".into(),
+            },
+            &ctx,
+        );
+        app.apply(
+            Action::FetchStatusVideo {
+                id: "img-status".into(),
+            },
+            &ctx,
+        );
+        assert!(matches!(
+            commands.try_recv().expect("deleted file refetches"),
+            Command::FetchStatusMedia { id } if id == "img-status"
+        ));
+        assert!(commands.try_recv().is_err(), "duplicate refetch prevented");
     }
 
     /// A status's video plays in the Updates viewer even though no chat

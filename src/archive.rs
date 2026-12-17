@@ -1696,8 +1696,19 @@ impl Archive {
             "INSERT INTO contacts (id, full_name, first_name, push_name, saved)
              SELECT ?2, full_name, first_name, push_name, saved FROM contacts WHERE id = ?1
              ON CONFLICT(id) DO UPDATE SET
-                full_name = COALESCE(NULLIF(contacts.full_name, ''), NULLIF(excluded.full_name, '')),
-                first_name = COALESCE(NULLIF(contacts.first_name, ''), NULLIF(excluded.first_name, '')),
+                full_name = CASE
+                    WHEN (excluded.saved > contacts.saved AND NULLIF(excluded.full_name, '') IS NOT NULL)
+                        OR (NULLIF(contacts.full_name, '') IS NULL AND NULLIF(excluded.full_name, '') IS NOT NULL)
+                        THEN excluded.full_name
+                    ELSE contacts.full_name
+                END,
+                first_name = CASE
+                    WHEN (excluded.saved > contacts.saved AND NULLIF(excluded.full_name, '') IS NOT NULL)
+                        OR (NULLIF(contacts.full_name, '') IS NULL AND NULLIF(excluded.full_name, '') IS NOT NULL)
+                        THEN excluded.first_name
+                    WHEN NULLIF(contacts.full_name, '') IS NOT NULL THEN contacts.first_name
+                    ELSE COALESCE(NULLIF(contacts.first_name, ''), NULLIF(excluded.first_name, ''))
+                END,
                 push_name = COALESCE(NULLIF(contacts.push_name, ''), NULLIF(excluded.push_name, '')),
                 saved = MAX(contacts.saved, excluded.saved)",
             params![lid_chat, phone_chat],
@@ -6626,6 +6637,40 @@ pub(crate) mod tests {
             None,
             "a rename without a first name drops the old one"
         );
+    }
+
+    #[test]
+    fn merge_lid_keeps_full_and_first_name_from_same_contact() {
+        let archive = Archive::in_memory().expect("opens");
+        archive
+            .upsert_contact(&Contact {
+                id: "1555000999@s.whatsapp.net".into(),
+                full_name: Some("Alice".into()),
+                first_name: None,
+                push_name: None,
+                saved: true,
+            })
+            .unwrap();
+        archive
+            .upsert_contact(&Contact {
+                id: "999999@lid".into(),
+                full_name: Some("Old Alias".into()),
+                first_name: Some("WrongFirst".into()),
+                push_name: Some("Pushy".into()),
+                saved: false,
+            })
+            .unwrap();
+        archive.put_lid("999999", "1555000999").unwrap();
+        let merged = archive
+            .contact("1555000999@s.whatsapp.net")
+            .unwrap()
+            .expect("merged contact");
+        assert_eq!(merged.full_name.as_deref(), Some("Alice"));
+        assert_eq!(
+            merged.first_name, None,
+            "merge must not pair phone full_name with LID first_name"
+        );
+        assert_eq!(merged.push_name.as_deref(), Some("Pushy"));
     }
 
     #[test]

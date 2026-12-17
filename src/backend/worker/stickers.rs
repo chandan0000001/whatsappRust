@@ -8,6 +8,10 @@
 use super::*;
 use whatsapp_rust::schemas;
 
+/// Short cooldown (15 min) when a synced favorite has no download reference yet,
+/// kept separate from the 7-day server 404/410 cooldown so newly arriving refs retry promptly.
+const NO_REF_COOLDOWN_SECS: u64 = 15 * 60;
+
 /// The hex content hash for a WhatsApp `filehash`. WhatsApp writes standard
 /// padded base64, but an unpadded or URL-safe digest names the same file.
 pub(super) fn hash_of_filehash(filehash: &str) -> Option<String> {
@@ -717,6 +721,9 @@ impl Worker {
             let _ = self
                 .archive
                 .set_meta(&format!("favorite_sticker_gone:{hash}"), "0");
+            let _ = self
+                .archive
+                .set_meta(&format!("favorite_sticker_noref:{hash}"), "0");
         }
         log::info!(
             "favorite sticker {} on the {source}",
@@ -768,14 +775,17 @@ impl Worker {
             .collect();
         if candidates.is_empty() {
             log::info!(
-                "favorite sticker has no download references or local copy; pausing retries for a week"
+                "favorite sticker has no download references or local copy; waiting for references before retrying"
             );
             let _ = self.archive.set_meta(
-                &format!("favorite_sticker_gone:{hash}"),
+                &format!("favorite_sticker_noref:{hash}"),
                 &crate::util::now().to_string(),
             );
             return;
         }
+        let _ = self
+            .archive
+            .set_meta(&format!("favorite_sticker_noref:{hash}"), "0");
         let Some(client) = self.client.clone() else {
             log::info!("a favorite sticker will be fetched once connected");
             return;
@@ -898,18 +908,48 @@ impl Worker {
         }
     }
 
-    /// Whether this favorite's file was gone from the servers not long ago,
-    /// so asking again on this connection would only spend the rate limit.
-    fn favorite_recently_gone(&self, hash: &str) -> bool {
-        self.archive
-            .meta(&format!("favorite_sticker_gone:{hash}"))
+    /// Whether a favorite has an active no-reference cooldown and still has no
+    /// usable download reference.
+    fn favorite_waiting_for_reference(&self, hash: &str) -> bool {
+        let on_cooldown = self
+            .archive
+            .meta(&format!("favorite_sticker_noref:{hash}"))
             .ok()
             .flatten()
             .and_then(|at| at.parse::<u64>().ok())
             .is_some_and(|at| {
-                (crate::util::now().max(0) as u64).saturating_sub(at)
-                    < super::sticker_pace::GONE_FOR.as_secs()
-            })
+                at > 0
+                    && (crate::util::now().max(0) as u64).saturating_sub(at)
+                        < NO_REF_COOLDOWN_SECS
+            });
+        if !on_cooldown {
+            return false;
+        }
+        let has_stored_ref = self
+            .archive
+            .favorite_sticker(hash)
+            .ok()
+            .flatten()
+            .and_then(|known| known.action)
+            .and_then(|raw| wa::sync_action_value::StickerAction::decode_from_slice(&raw).ok())
+            .is_some_and(|a| fetchable(&a));
+        !has_stored_ref && !self.sticker_references(hash).iter().any(fetchable)
+    }
+
+    /// Whether this favorite's file was gone from the servers not long ago,
+    /// so asking again on this connection would only spend the rate limit.
+    fn favorite_recently_gone(&self, hash: &str) -> bool {
+        self.favorite_waiting_for_reference(hash)
+            || self
+                .archive
+                .meta(&format!("favorite_sticker_gone:{hash}"))
+                .ok()
+                .flatten()
+                .and_then(|at| at.parse::<u64>().ok())
+                .is_some_and(|at| {
+                    (crate::util::now().max(0) as u64).saturating_sub(at)
+                        < super::sticker_pace::GONE_FOR.as_secs()
+                })
     }
 
     /// Keeps a fetched favorite only when it is the sticker the phone named.
@@ -2052,19 +2092,31 @@ mod tests {
         worker.fetch_favorite(hash.clone());
         worker.fetch_missing_favorites();
 
-        let key = format!("favorite_sticker_gone:{hash}");
+        let noref_key = format!("favorite_sticker_noref:{hash}");
+        let gone_key = format!("favorite_sticker_gone:{hash}");
+        assert!(worker.favorite_waiting_for_reference(&hash));
         assert!(worker.favorite_recently_gone(&hash));
+        assert!(
+            worker.archive.meta(&gone_key).unwrap().is_none(),
+            "missing download references must not mark the sticker permanently gone for 7 days"
+        );
 
         // Subsequent update with valid CDN references clears cooldown marker immediately.
         worker.favorite_sticker_update(&phone_favorite(&bytes, true, now_millis() + 1000));
+        assert!(!worker.favorite_waiting_for_reference(&hash));
         assert!(!worker.favorite_recently_gone(&hash));
         let cleared: i64 = worker
             .archive
-            .meta(&key)
+            .meta(&noref_key)
             .unwrap()
             .expect("setting exists")
             .parse()
             .unwrap();
         assert_eq!(cleared, 0);
+
+        // Server 404/410 failure does record the 7-day gone cooldown.
+        worker.favorite_fetched(&hash, Err("http_status: Some(404)".to_owned()));
+        assert!(worker.favorite_recently_gone(&hash));
+        assert!(worker.archive.meta(&gone_key).unwrap().is_some());
     }
 }

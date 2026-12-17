@@ -604,17 +604,27 @@ async fn request_reupload(
         return Err(error);
     };
     let request = MediaReuploadRequest { target, media_key };
-    match client.media_reupload().request(&request).await {
+    classify_reupload_result(client.media_reupload().request(&request).await)
+}
+
+pub(super) fn classify_reupload_result(
+    result: Result<MediaRetryResult, whatsapp_rust::MediaReuploadError>,
+) -> Result<String, String> {
+    match result {
         Ok(MediaRetryResult::Success { direct_path, .. }) => Ok(direct_path),
-        Ok(_) => Err("No longer available on WhatsApp's servers".to_owned()),
+        Ok(MediaRetryResult::NotFound | MediaRetryResult::DecryptionError)
+        | Err(whatsapp_rust::MediaReuploadError::Rejected {
+            code: Some(404 | 410),
+            ..
+        }) => Err("No longer available on WhatsApp's servers".to_owned()),
         // The phone is already fetching another file of this message, such
         // as a sticker's picture while its sound is asked for.
         Err(whatsapp_rust::MediaReuploadError::Conflict(_)) => {
             Err("Still fetching from your phone. Try again in a moment".to_owned())
         }
-        Err(_error) => {
-            log::info!("media re-upload was not granted");
-            Err("No longer available on WhatsApp's servers".to_owned())
+        Ok(MediaRetryResult::GeneralError) | Err(_) => {
+            log::info!("media re-upload did not complete; will allow retry");
+            Err("Could not reach your phone for media. Try again in a moment".to_owned())
         }
     }
 }
@@ -4231,25 +4241,44 @@ impl Worker {
         let lid_chat = format!("{lid}@lid");
         if let Some(old) = self.contacts.remove(&lid_chat) {
             let merged = match self.contacts.get(&chat) {
-                Some(existing) => Contact {
-                    id: chat.clone(),
-                    full_name: existing
-                        .full_name
-                        .clone()
-                        .filter(|n| !n.is_empty())
-                        .or(old.full_name.filter(|n| !n.is_empty())),
-                    first_name: existing
-                        .first_name
-                        .clone()
-                        .filter(|n| !n.is_empty())
-                        .or(old.first_name.filter(|n| !n.is_empty())),
-                    push_name: existing
-                        .push_name
-                        .clone()
-                        .filter(|n| !n.is_empty())
-                        .or(old.push_name.filter(|n| !n.is_empty())),
-                    saved: existing.saved || old.saved,
-                },
+                Some(existing) => {
+                    let nonempty = |s: &Option<String>| {
+                        s.as_ref().is_some_and(|text| !text.is_empty())
+                    };
+                    let prefer_old = (old.saved && !existing.saved && nonempty(&old.full_name))
+                        || (!nonempty(&existing.full_name) && nonempty(&old.full_name));
+                    let (full_name, first_name) = if prefer_old {
+                        (
+                            old.full_name.clone().filter(|n| !n.is_empty()),
+                            old.first_name.clone().filter(|n| !n.is_empty()),
+                        )
+                    } else if nonempty(&existing.full_name) {
+                        (
+                            existing.full_name.clone().filter(|n| !n.is_empty()),
+                            existing.first_name.clone().filter(|n| !n.is_empty()),
+                        )
+                    } else {
+                        (
+                            None,
+                            existing
+                                .first_name
+                                .clone()
+                                .filter(|n| !n.is_empty())
+                                .or(old.first_name.clone().filter(|n| !n.is_empty())),
+                        )
+                    };
+                    Contact {
+                        id: chat.clone(),
+                        full_name,
+                        first_name,
+                        push_name: existing
+                            .push_name
+                            .clone()
+                            .filter(|n| !n.is_empty())
+                            .or(old.push_name.filter(|n| !n.is_empty())),
+                        saved: existing.saved || old.saved,
+                    }
+                }
                 None => Contact {
                     id: chat.clone(),
                     ..old
@@ -33007,5 +33036,38 @@ mod local_gif_upload_error_tests {
             _ => None,
         });
         assert_eq!(failed, Some(("pending-1".to_owned(), false)));
+    }
+
+    #[test]
+    fn learn_lid_keeps_full_name_and_first_name_atomic() {
+        let (mut worker, _, _, _) = super::receipt_tests::worker();
+        worker.contacts.insert(
+            "15550001@s.whatsapp.net".to_owned(),
+            Contact {
+                id: "15550001@s.whatsapp.net".to_owned(),
+                full_name: Some("Alice".to_owned()),
+                first_name: None,
+                push_name: None,
+                saved: true,
+            },
+        );
+        worker.contacts.insert(
+            "999001@lid".to_owned(),
+            Contact {
+                id: "999001@lid".to_owned(),
+                full_name: Some("Old Alias".to_owned()),
+                first_name: Some("WrongFirst".to_owned()),
+                push_name: Some("Push".to_owned()),
+                saved: false,
+            },
+        );
+        worker.learn_lid("999001", "15550001");
+        let merged = worker.contacts.get("15550001@s.whatsapp.net").unwrap();
+        assert_eq!(merged.full_name.as_deref(), Some("Alice"));
+        assert_eq!(
+            merged.first_name, None,
+            "first_name from another contact record must not attach to existing full_name"
+        );
+        assert_eq!(merged.push_name.as_deref(), Some("Push"));
     }
 }
