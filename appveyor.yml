@@ -15,6 +15,18 @@
 image: Visual Studio 2022
 
 install:
+  # The image's stock perl is incomplete: the vendored OpenSSL build
+  # dies with "Can't locate Locale/Maketex/Simple.pm" (run 1.0.6).
+  # Strawberry Perl ships the full module set OpenSSL needs. CMake
+  # is installed too because the opus build script shells out to it
+  # and the image PATH entry is not guaranteed.
+  - ps: |
+      choco install -y strawberryperl cmake
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      $env:Path = "C:\Strawberry\perl\bin;C:\Strawberry\c\bin;" + $env:Path
+      perl -e 'print qq(perl $^V\n)'
+      cmake --version | Select-Object -First 1
+      Write-Host "STEP0 perl and cmake ready"
   - ps: |
       $ProgressPreference = 'SilentlyContinue'
       Write-Host "STEP1 downloading rustup-init"
@@ -37,6 +49,7 @@ install:
 
 build_script:
   - ps: |
+      $env:Path = "C:\Strawberry\perl\bin;C:\Strawberry\c\bin;" + $env:Path
       cargo fmt --all --check
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       cargo build --release --locked
