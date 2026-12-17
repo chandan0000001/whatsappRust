@@ -109,7 +109,7 @@
 
     <!-- Per-user components use an HKCU value as their key path. -->
     <ComponentGroup Id="Program" Directory="INSTALLFOLDER">
-      <Component Id="Program" Guid="{80790444-EE64-476E-8B15-11A551054820}">
+      <Component Id="Program" Guid="{9068E83C-D2FA-4BF5-BD2B-996F56B1677C}">
         <File Id="whatsappRustExe" Name="whatsappRust.exe" Source="$(SourceDir)\whatsappRust.exe" KeyPath="no" />
         <!-- The updater's sign that this copy came from an installer. -->
         <File Id="InstallerMarker" Name="whatsapprust-installer.txt"
@@ -118,7 +118,7 @@
           Name="InstallFolder" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
         <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
       </Component>
-      <Component Id="Documents" Guid="{80790444-EE64-476E-8B15-11A551054820}">
+      <Component Id="Documents" Guid="{728DB1BA-A36D-4FDB-AEF6-A172F22FEECB}">
         <File Id="Readme" Name="README.md" Source="$(SourceDir)\README.md" KeyPath="no" />
         <File Id="License" Name="LICENSE" Source="$(SourceDir)\LICENSE" KeyPath="no" />
         <File Id="Notices" Name="THIRD-PARTY-NOTICES.md" Source="$(SourceDir)\THIRD-PARTY-NOTICES.md" KeyPath="no" />
@@ -132,7 +132,7 @@
         command the replaced install registered; another program's, for the
         user or the machine, is left alone.
       -->
-      <Component Id="WhatsAppLinks" Guid="{80790444-EE64-476E-8B15-11A551054820}"
+      <Component Id="WhatsAppLinks" Guid="{F42D2645-37D0-47BC-B6E7-CB056BA40EF9}"
         Condition="(NOT USERWHATSAPPHANDLER AND NOT USERWHATSAPPVERB AND NOT MACHINEWHATSAPPHANDLER AND NOT MACHINEWHATSAPPVERB) OR (OURWHATSAPPHANDLER AND USERWHATSAPPHANDLER ~= OURWHATSAPPHANDLER AND NOT USERWHATSAPPVERB)">
         <RegistryValue Root="HKCU" Key="Software\Classes\whatsapp"
           Type="string" Value="URL:whatsapp" />
@@ -151,7 +151,7 @@
         fastsapp.exe copy Inno kept for updaters up to 0.16.5 goes too: those
         updaters only run the setup program, and whatsappRust deletes the copy itself.
       -->
-      <Component Id="InnoTakeover" Guid="{80790444-EE64-476E-8B15-11A551054820}" Condition="INNOFOLDER">
+      <Component Id="InnoTakeover" Guid="{3C068BE2-C306-4ECD-BE60-510E137D8AB2}" Condition="INNOFOLDER">
         <RemoveFile Id="InnoUninstaller" Name="unins000.*" On="install" />
         <RemoveFile Id="LegacyExe" Name="fastsapp.exe" On="install" />
         <RemoveRegistryKey Root="HKCU" Action="removeOnInstall"
@@ -162,7 +162,7 @@
     </ComponentGroup>
 
     <ComponentGroup Id="Shortcuts">
-      <Component Id="StartMenuShortcut" Guid="{80790444-EE64-476E-8B15-11A551054820}" Directory="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut" Guid="{077A8562-A258-4D3E-9952-2C20FA0ED066}" Directory="ProgramMenuFolder">
         <Shortcut Id="whatsappRustShortcut" Name="whatsappRust"
           Description="WhatsApp, native and fast"
           Target="[#whatsappRustExe]" WorkingDirectory="INSTALLFOLDER">
@@ -174,7 +174,7 @@
         <RegistryValue Root="HKCU" Key="Software\whatsappRust"
           Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
-      <Component Id="DesktopShortcut" Guid="{80790444-EE64-476E-8B15-11A551054820}" Directory="DesktopFolder" Condition="DESKTOPSHORTCUT">
+      <Component Id="DesktopShortcut" Guid="{2035F90C-2AC1-4A8B-8978-49E37F53C499}" Directory="DesktopFolder" Condition="DESKTOPSHORTCUT">
         <Shortcut Id="DesktopwhatsappRustShortcut" Name="whatsappRust"
           Target="[#whatsappRustExe]" WorkingDirectory="INSTALLFOLDER">
           <ShortcutProperty Key="System.AppUserModel.ID" Value="io.github.chandan0000001.whatsappRust" />
@@ -196,14 +196,14 @@
       own process is a separate helper and has quit whatsappRust first.
     -->
     <util:CloseApplication Id="whatsappRustRunning" Target="whatsappRust.exe"
-      Property="ZAPFASTRUNNING" RebootPrompt="no" />
+      Property="WHATSAPPRUNNING" RebootPrompt="no" />
     <util:CloseApplication Id="LegacyRunning" Target="fastsapp.exe"
-      Property="ZAPFASTRUNNING" RebootPrompt="no" />
+      Property="WHATSAPPRUNNING" RebootPrompt="no" />
     <CustomAction Id="RefuseWhileRunning"
       Error="whatsappRust is running. Quit whatsappRust, then try again." />
     <InstallExecuteSequence>
       <Custom Action="RefuseWhileRunning" After="Wix4CloseApplications_$(sys.BUILDARCHSHORT)"
-        Condition="ZAPFASTRUNNING" />
+        Condition="WHATSAPPRUNNING" />
     </InstallExecuteSequence>
   </Package>
 </Wix>

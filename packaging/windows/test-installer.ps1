@@ -15,7 +15,10 @@ $root = Join-Path $env:RUNNER_TEMP "whatsappRust-installer-test"
 Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
 New-Item -ItemType Directory $root | Out-Null
 
-$innoKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{F2512314-384A-4002-9933-AB840FD01639}_is1"
+# The Inno AppId in whatsappRust.iss, which is also the MSI UpgradeCode in
+# whatsappRust.wxs: the fork minted its own so its packages never replace an
+# upstream ZapFast install (or the reverse).
+$innoKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{80790444-EE64-476E-8B15-11A551054820}_is1"
 $startMenu = Join-Path ([Environment]::GetFolderPath("Programs")) "whatsappRust.lnk"
 $desktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "whatsappRust.lnk"
 $defaultFolder = Join-Path $env:LOCALAPPDATA "Programs\whatsappRust"
@@ -127,7 +130,7 @@ function Opens($folder) {
 function Entries {
   $installer = New-Object -ComObject WindowsInstaller.Installer
   $products = $installer.GetType().InvokeMember("RelatedProducts", "GetProperty", $null, $installer,
-    @("{AC7FEAEC-54FA-4A71-95A5-532EE484B6A9}"))
+    @("{80790444-EE64-476E-8B15-11A551054820}"))
   $count = @($products).Count
   if (Test-Path $innoKey) { $count += 1 }
   $count
