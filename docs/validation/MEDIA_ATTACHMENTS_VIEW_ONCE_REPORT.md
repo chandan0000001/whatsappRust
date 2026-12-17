@@ -62,8 +62,8 @@ Three concrete issues caused ambiguous menus, broken video previews, and partial
 
 Captured in headless `--demo` mode to the conversation artifact directory (kept outside `docs/` per `.github/scripts/check-review-evidence.py`):
 
-- Attachment menu categories (`Document`, `Photos & videos`, `Camera`, `Location`, `Poll`): `/home/chandan/.gemini/antigravity-cli/brain/6315b6fa-a5f6-4740-b6f8-75a883a7a71b/phase24d-attachment-menu.png`
-- View Once active preview banner (`① View once: recipient can open once on phone; not kept in chat history.`), `Send as document` action button, and circled-`1` caption toggle: `/home/chandan/.gemini/antigravity-cli/brain/6315b6fa-a5f6-4740-b6f8-75a883a7a71b/phase24d-view-once-preview.png`
+- Attachment menu categories (`Document`, `Photos & videos`, `Camera`, `Location`, `Poll`): `captured out-of-repo for PR review (phase24d-attachment-menu.png)`
+- View Once active preview banner (`① View once: recipient can open once on phone; not kept in chat history.`), `Send as document` action button, and circled-`1` caption toggle: `captured out-of-repo for PR review (phase24d-view-once-preview.png)`
 
 ## 6. Automated validation results
 
@@ -97,6 +97,6 @@ All live WhatsApp network and official-client recipient checks remain **PENDING*
 ## 8. Launch command for maintainer verification
 
 ```sh
-cd /home/chandan/Desktop/whatsappRust
+# Run from the repository root
 scripts/run-test-profile.sh
 ```

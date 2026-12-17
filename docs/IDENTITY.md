@@ -46,7 +46,7 @@ dependency or cloud storage was added.
   whatsappRust's own `io.github.chandan0000001.whatsappRust.plist`.
 - Single-instance uses its own slot and legacy port, so both apps can run
   simultaneously with separate linked devices.
-- Theme/Omarchy slug is `whatsappRust` (`~/.config/whatsappRust/themes`),
+- Theme/Omarchy slug is `whatsapprust` (`~/.config/whatsapprust/themes`),
   hook file `contrib/omarchy/whatsappRust-theme`.
 
 ## Updates and publishing (disabled until verified)

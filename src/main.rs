@@ -184,12 +184,12 @@ fn control(command: &Control, sent: single_instance::Sent) -> (i32, Option<Strin
 /// hiding real clipboard failures (`arboard=error`) or any other warning.
 fn default_log_filter(verbose: bool) -> &'static str {
     if verbose {
-        "info,zapfast=debug,whatsapp_rust=debug,wacore=debug"
+        "info,whatsapprust=debug,whatsapp_rust=debug,wacore=debug"
     } else {
         // env_logger treats '/' as a message-regex separator, so it cannot
         // select the literal target Client/AppState here. Enable Client INFO;
         // the protocol redactor reduces every such line to a fixed category.
-        "warn,zapfast=info,fastframe_fonts=info,Client=info,arboard=error"
+        "warn,whatsapprust=info,fastframe_fonts=info,Client=info,arboard=error"
     }
 }
 
@@ -1369,6 +1369,25 @@ mod log_filter_tests {
             default_log_filter(true),
             log::Level::Warn,
             "arboard::platform::linux"
+        ));
+    }
+
+    #[test]
+    fn default_log_filter_enables_whatsapprust_targets() {
+        assert!(matches(
+            default_log_filter(false),
+            log::Level::Info,
+            "whatsapprust::backend::worker"
+        ));
+        assert!(!matches(
+            default_log_filter(false),
+            log::Level::Debug,
+            "whatsapprust::backend::worker"
+        ));
+        assert!(matches(
+            default_log_filter(true),
+            log::Level::Debug,
+            "whatsapprust::backend::worker"
         ));
     }
 }

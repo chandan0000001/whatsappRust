@@ -233,11 +233,7 @@ fn versions(app: &mut App, ui: &mut Ui, label_width: f32) {
         );
         theme::text(
             ui,
-            format!(
-                "({} {})",
-                identity::ORIGINAL_DISPLAY_NAME,
-                identity::VERSION
-            ),
+            format!("({})", identity::ORIGINAL_DISPLAY_NAME),
             theme::regular(DETAIL_FONT_SIZE),
             palette.secondary,
         );
@@ -340,57 +336,61 @@ pub fn dialog(app: &mut App, ui: &mut Ui) {
     );
     header(app, ui, 44.0, 17.0);
     ui.add_space(10.0);
-    theme::paragraph(
-        ui,
-        crate::i18n::gettext(
-            app.locale,
-            "A native WhatsApp client built with Rust, egui, fastframe and whatsapp-rust. Messages are end-to-end encrypted on this device.",
-        ),
-        theme::regular(DETAIL_FONT_SIZE),
-        palette.text,
-    );
-    theme::paragraph(
-        ui,
-        crate::i18n::gettext(
-            app.locale,
-            "This is an unofficial client. Using it may be against WhatsApp's terms of service and could get an account suspended.",
-        ),
-        theme::regular(DETAIL_FONT_SIZE),
-        palette.secondary,
-    );
-    ui.add_space(10.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
-        link(
-            app,
-            ui,
-            &crate::i18n::gettext(app.locale, "Source code"),
-            identity::REPOSITORY_URL,
-        );
-        dot(ui, &palette);
-        link(app, ui, "fastframe", "https://fastframe.dev");
-        dot(ui, &palette);
-        link(
-            app,
-            ui,
-            "whatsapp-rust",
-            "https://github.com/oxidezap/whatsapp-rust",
-        );
-    });
-    ui.add_space(12.0);
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        developer(app, ui, label_width);
-    });
-    ui.add_space(10.0);
-    based_on(app, ui, label_width);
-    ui.add_space(10.0);
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        versions(app, ui, label_width);
-    });
-    ui.add_space(8.0);
-    licence(app, ui);
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            theme::paragraph(
+                ui,
+                crate::i18n::gettext(
+                    app.locale,
+                    "A native WhatsApp client built with Rust, egui, fastframe and whatsapp-rust. Messages are end-to-end encrypted on this device.",
+                ),
+                theme::regular(DETAIL_FONT_SIZE),
+                palette.text,
+            );
+            theme::paragraph(
+                ui,
+                crate::i18n::gettext(
+                    app.locale,
+                    "This is an unofficial client. Using it may be against WhatsApp's terms of service and could get an account suspended.",
+                ),
+                theme::regular(DETAIL_FONT_SIZE),
+                palette.secondary,
+            );
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+                link(
+                    app,
+                    ui,
+                    &crate::i18n::gettext(app.locale, "Source code"),
+                    identity::REPOSITORY_URL,
+                );
+                dot(ui, &palette);
+                link(app, ui, "fastframe", "https://fastframe.dev");
+                dot(ui, &palette);
+                link(
+                    app,
+                    ui,
+                    "whatsapp-rust",
+                    "https://github.com/oxidezap/whatsapp-rust",
+                );
+            });
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                developer(app, ui, label_width);
+            });
+            ui.add_space(10.0);
+            based_on(app, ui, label_width);
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                versions(app, ui, label_width);
+            });
+            ui.add_space(8.0);
+            licence(app, ui);
+        });
 }
 
 #[cfg(test)]
@@ -399,10 +399,32 @@ mod tests {
 
     #[test]
     fn links_only_open_on_click() {
-        // The helper pushes OpenUrl only from the click branch; rendering
-        // must not touch the network or the opener.
-        let source = include_str!("about.rs");
-        assert!(source.contains("Action::OpenUrl"));
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = crate::app::App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            crate::settings::Settings::default(),
+        );
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                dialog(&mut app, ui);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            !app.actions
+                .iter()
+                .any(|action| matches!(action, Action::OpenUrl(_))),
+            "rendering About must never emit Action::OpenUrl without a click"
+        );
     }
 
     #[test]

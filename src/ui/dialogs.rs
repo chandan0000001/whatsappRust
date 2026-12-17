@@ -1452,7 +1452,7 @@ fn confirm_start_over(app: &mut App, ui: &mut egui::Ui) {
         &[
             &crate::i18n::gettext(
                 locale,
-                "whatsappRust keeps your unreadable archive as a separate file, creates a new one, and asks you to link again. Linking again brings back recent history from your phone. Afterwards, remove the old whatsappRust entry under Linked devices on your phone.",
+                "whatsappRust keeps your unreadable archive as a separate file, creates a new one, and asks you to link again. Linking again brings back recent history from your phone. Afterwards, remove the old whatsappRust entry under Linked devices on your phone (older sessions may appear under ZapFast or FastsApp).",
             ),
             &crate::i18n::gettext(
                 locale,

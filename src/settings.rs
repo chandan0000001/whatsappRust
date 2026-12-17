@@ -758,10 +758,16 @@ impl Default for Settings {
 pub const SETTINGS_VERSION: u32 = 1;
 
 /// Optional build-time GIPHY key from `WHATSAPPRUST_GIPHY_KEY`.
-/// The previous name remains accepted for existing build setups.
+/// Legacy `ZAPFAST_GIPHY_KEY` and `FASTSAPP_GIPHY_KEY` remain accepted for existing build setups.
 pub const BUILT_IN_GIPHY_KEY: Option<&str> = match option_env!("WHATSAPPRUST_GIPHY_KEY") {
     Some(key) if !key.is_empty() => Some(key),
-    _ => option_env!("FASTSAPP_GIPHY_KEY"),
+    _ => match option_env!("ZAPFAST_GIPHY_KEY") {
+        Some(key) if !key.is_empty() => Some(key),
+        _ => match option_env!("FASTSAPP_GIPHY_KEY") {
+            Some(key) if !key.is_empty() => Some(key),
+            _ => None,
+        },
+    },
 };
 
 impl Settings {

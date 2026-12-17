@@ -8,7 +8,7 @@
   - `46a2a2f` — Harden screen-sharing portal cancellation, gating, and frame pacing
   - `5d56084` — Polish narrow picker bounds and failed provisional bubble actions
 - **Upstream base**: `1926cd8` (`whatsapp-rust` pinned `8d17998`, upstream `v0.22.1`)
-- **Non-demo release binary**: `/home/chandan/Desktop/whatsappRust/target/release/whatsappRust` (`86,906,176` bytes at `5d56084`)
+- **Non-demo release binary**: `target/release/whatsappRust` (`86,906,176` bytes at `5d56084`)
 - **Scope**: Hardened worst-case local GIF conversion peak memory, asynchronous Wayland ScreenCast portal cancellation and frame pacing, provisional UI retry/remove interaction, and narrow-window picker bounds without altering previous theme/motion architecture or introducing unverified direct-call screen-sharing protocol changes.
 
 ---
@@ -137,7 +137,7 @@
 pgrep -a whatsappRust || true
 
 # Launch non-demo release build on isolated linked profile (~/.local/share/whatsappRust-test-profile/default):
-cd /home/chandan/Desktop/whatsappRust
+# Run from the repository root
 scripts/run-test-profile.sh
 ```
 

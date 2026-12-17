@@ -4,7 +4,7 @@ set -euo pipefail
 
 # These overrides also let the hook be tested without changing the desktop.
 theme_dir=${WHATSAPPRUST_OMARCHY_THEME_DIR:-$HOME/.local/state/omarchy/current/theme}
-themes_dir=${WHATSAPPRUST_THEMES_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/whatsappRust/themes}
+themes_dir=${WHATSAPPRUST_THEMES_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/whatsapprust/themes}
 source_file=$theme_dir/whatsappRust.json
 
 # A theme without a generated palette leaves the last accepted colors alone.

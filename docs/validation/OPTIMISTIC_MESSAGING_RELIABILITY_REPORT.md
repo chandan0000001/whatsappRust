@@ -4,7 +4,7 @@
 - **Code Commit**: `ce91802` (*Harden provisional send reconciliation, attempt gating, and resource bounds*)
 - **Upstream Base**: `1926cd8` (`crmne/zapfast`)
 - **Pinned `whatsapp-rust`**: `8d17998`
-- **Build Artifact**: `/home/chandan/Desktop/whatsappRust/target/release/whatsappRust` (non-demo release binary rebuilt at final tip commit)
+- **Build Artifact**: `target/release/whatsappRust` (non-demo release binary rebuilt at final tip commit)
 
 ---
 
@@ -124,12 +124,12 @@ Executed via `phase20_provisional_stress_and_eviction_benchmark` (`cargo test --
 
 - **Process check**: No running `whatsappRust` process was found on the host (prior Phase 17 PID `294373` is no longer active; no stale process needs killing before launch).
 - **Preserved isolated test profile**: `~/.local/share/whatsappRust-test-profile/default/state/whatsapprust/accounts/1/` retains existing `archive.db` (~32.0 MB), `session.db` (~2.76 MB), `settings.json`, and `stickers/` untouched.
-- **Release executable**: `/home/chandan/Desktop/whatsappRust/target/release/whatsappRust` (non-demo).
+- **Release executable**: `target/release/whatsappRust` (non-demo).
 
 ### Launch & Monitoring Commands
 
 ```sh
-cd /home/chandan/Desktop/whatsappRust
+# Run from the repository root
 scripts/run-test-profile.sh
 ```
 
@@ -137,7 +137,7 @@ Once running, read its actual PID (e.g. via `pgrep -fa whatsappRust`) and monito
 
 ```sh
 PID=$(pgrep -n -x whatsappRust)
-/home/chandan/Desktop/whatsappRust/scripts/monitor-resources.sh "$PID" 5 0 ~/.cache/monitor-phase20.csv \
+scripts/monitor-resources.sh "$PID" 5 0 ~/.cache/monitor-phase20.csv \
   ~/.local/share/whatsappRust-test-profile/default/state
 ```
 
