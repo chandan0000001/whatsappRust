@@ -2,7 +2,7 @@
 
 - **Branch:** `fix/security-and-data-integrity`
 - **HEAD at audit start:** `5820dbc` (Phase 26C completion commit), working tree clean
-- **Publication status at writing:** NOT pushed. Exact proposed command is in section 5, awaiting maintainer approval per the phase instructions.
+- **Publication status:** Pushed to origin on maintainer instruction after the initial hold (section 9). Hosted CI was then triggered; all jobs are blocked by a GitHub account billing lock (section 9).
 
 ## 1. Repository and Git integrity audit
 
@@ -109,3 +109,43 @@ Next step for each candidate, when the maintainer approves preparing it: create 
 - Live account behaviour (linking, history sync, calls): not exercised by automation in 26D by design.
 - Risk if the maintainer pushes and tags without CI: a tag would run the full release pipeline (including signing/publishing gates) for the first time on the fork; do not tag until section 4 rows have passed on runners.
 - Risk in upstream preparation: all simulated cherry-picks conflict, so upstream candidates must be reproduced patch-by-patch and retested; a blind cherry-pick would drag fork identity strings into upstream files.
+
+## 9. Addendum: hosted-runner CI attempt (2026-12-17)
+
+Acting on the maintainer instruction to handle cross-platform verification through GitHub Actions hosted runners (the maintainer has no Windows or macOS hardware; Arch Linux is the verified local platform):
+
+1. **Origin push executed**: `git push origin fix/security-and-data-integrity` created the branch on `chandan0000001/whatsappRust` (new branch, no force, no release, nothing to upstream).
+2. **Workflow dispatch initially unavailable**: `gh workflow run` returned 404 ("workflow not found on the default branch") because this fork had zero registered workflows and zero runs before today. Dispatch to `crmne/zapfast` without `--repo` correctly failed with 403 and touched nothing upstream.
+3. **Fork-internal PR opened to register and trigger CI**: PR #1 (`fix/security-and-data-integrity` into `integration/stable`, https://github.com/chandan0000001/whatsappRust/pull/1). This registered the workflows (CI, Flatpak, Packaging, Policy now show active) and triggered four pull_request runs.
+4. **All jobs blocked by account billing lock.** Every job failed in 3-9 seconds without starting, with the identical annotation: "The job was not started because your account is locked due to a billing issue."
+
+| Workflow | Run | URL | Jobs attempted | Result |
+|---|---|---|---|---|
+| CI | 50108618252 | https://github.com/chandan0000001/whatsappRust/actions/runs/50108618252 | quality, test (ubuntu-latest), Nix package (x86_64-linux), Dependency advisories | Blocked (billing lock) |
+| Packaging | 50108619507 | https://github.com/chandan0000001/whatsappRust/actions/runs/50108619507 | Windows installer, User installer, packaging/configuration | Blocked (billing lock) |
+| Flatpak | 50108618125 | https://github.com/chandan0000001/whatsappRust/actions/runs/50108618125 | source build job | Blocked (billing lock) |
+| Policy | 50108618149 | https://github.com/chandan0000001/whatsappRust/actions/runs/50108618149 | policy check | Blocked (billing lock) |
+
+No existing workflow files were changed for this; the shipped `ci.yml`, `packaging.yml` and `flatpak.yml` already contained the Windows, macOS, Nix and Flatpak jobs. Note the CI matrix logic: pull_request runs are Linux-only by design (runner budget), so after the billing lock is cleared the full Windows/macOS matrix needs either a push to the fork's `main` or a `workflow_dispatch` on the recovery branch (dispatch should work now that workflows are registered):
+
+```sh
+gh workflow run ci.yml --repo chandan0000001/whatsappRust --ref fix/security-and-data-integrity
+gh workflow run flatpak.yml --repo chandan0000001/whatsappRust --ref fix/security-and-data-integrity
+gh workflow run packaging.yml --repo chandan0000001/whatsappRust --ref fix/security-and-data-integrity -f publish=false -f version=""
+# or simply rerun the PR runs after billing is fixed:
+gh run rerun 50108618252 --repo chandan0000001/whatsappRust
+```
+
+The `release.yml` workflow (tags only, signing and publishing) was deliberately not triggered. No paid external CI was used. No artifacts were produced because no job started.
+
+### Verification classification after this attempt
+
+- **Verified on Arch Linux** (maintainer environment, plus 26D smoke test): application runs, isolated profile, settings persistence, packaging scripts pass.
+- **Build verified on Windows/macOS**: NO. No Windows or macOS job has run yet (blocked, above). Compilation success must not be claimed.
+- **Packaging verified on Windows/macOS**: NO. WiX/MSI, bundle and DMG remain unverified until the blocked jobs run.
+- **Runtime verified on Windows/macOS**: NO, and compilation alone would not establish it. GUI launch, camera, microphone, D-Bus and screen-sharing on those platforms remain unverified until interactive testing exists there; hosted runners can at most cover the demo smoke steps already encoded in `ci.yml`.
+
+### Required maintainer action to unblock
+
+Resolve the GitHub account billing lock for `chandan0000001` (GitHub Settings, Billing and plans: outstanding balance or payment method). This cannot be done from the repository or by an agent. Immediately after clearing it, rerun the four runs above or dispatch `ci.yml` as shown, then update this section with job results, runner images and artifact names.
+
