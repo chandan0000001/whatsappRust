@@ -2428,7 +2428,7 @@ fn wallpaper_image_sample(app: &mut App) {
     app.wallpaper_image.show_now(&path, image);
     app.account_mut().settings.wallpaper_image = Some(path.clone());
     app.account_mut().settings.chat_appearance.background =
-        crate::chat_theme::ChatBackground::Image(path);
+        Some(crate::chat_theme::ChatBackground::Image(path));
 }
 
 /// Sample stars, and the left panel that lists them. `menu` keeps one row's

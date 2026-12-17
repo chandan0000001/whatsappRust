@@ -16338,7 +16338,7 @@ mod reaction_tests {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let measure = |app: &mut App, density: crate::chat_theme::ChatDensity| -> f32 {
-            app.account_mut().settings.chat_appearance.density = density;
+            app.account_mut().settings.chat_appearance.density = Some(density);
             if let Some(conv) = app.account_mut().conversations.get_mut(&chat_id) {
                 conv.rows.clear();
             }

@@ -286,13 +286,13 @@ impl ChatDensity {
 
 /// What sits behind the bubbles, beyond the theme's chat colour.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "kind")]
+#[serde(rename_all = "snake_case", tag = "kind", content = "value")]
 pub enum ChatBackground {
     /// The resolved palette's chat colour (with the wallpaper doodles as
     /// the global wallpaper setting asks).
     #[default]
     Theme,
-    /// A solid colour, no doodles.
+    /// A solid colour (with wallpaper doodles when enabled and supported).
     Solid([u8; 3]),
     /// A lightweight drawn pattern over the chat colour.
     Pattern(crate::wallpaper::Pattern),
@@ -302,8 +302,8 @@ pub enum ChatBackground {
 }
 
 /// One chat appearance: a global default, or a per-chat override with the
-/// same shape. `None` fields inherit from the global default (and the
-/// built-in theme inherits the global palette).
+/// same shape. `None` fields and [`ChatThemeId::Inherit`] inherit from the
+/// global default when used as an override, or resolve to defaults globally.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChatAppearance {
     #[serde(default = "current_version")]
@@ -320,10 +320,10 @@ pub struct ChatAppearance {
     pub radius: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_size: Option<f32>,
-    #[serde(default)]
-    pub density: ChatDensity,
-    #[serde(default)]
-    pub background: ChatBackground,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density: Option<ChatDensity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<ChatBackground>,
 }
 
 fn current_version() -> u32 {
@@ -340,8 +340,8 @@ impl Default for ChatAppearance {
             bubble_out: None,
             radius: None,
             font_size: None,
-            density: ChatDensity::Comfortable,
-            background: ChatBackground::Theme,
+            density: None,
+            background: None,
         }
     }
 }
@@ -350,6 +350,16 @@ impl ChatAppearance {
     /// Whether this appearance changes anything from a plain inherit.
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Effective density after resolving an unset value to Comfortable.
+    pub fn effective_density(&self) -> ChatDensity {
+        self.density.unwrap_or_default()
+    }
+
+    /// Effective background after resolving an unset value to Theme.
+    pub fn effective_background(&self) -> &ChatBackground {
+        self.background.as_ref().unwrap_or(&ChatBackground::Theme)
     }
 
     /// The appearance with every value brought inside its supported
@@ -368,10 +378,7 @@ impl ChatAppearance {
 
     /// Merge `over` (a per-chat override) onto `self` (the global
     /// default), field by field: unset fields and an inherited theme
-    /// fall through to the global, everything else wins. Density and
-    /// background come from `over` only when `over` was stored at all,
-    /// because they have no "unset" form; callers pass `None` for
-    /// "no override", which keeps the global values.
+    /// fall through to the global, everything else wins.
     pub fn merged_with(&self, over: Option<&Self>) -> Self {
         let Some(over) = over else {
             return self.clone();
@@ -388,8 +395,8 @@ impl ChatAppearance {
             bubble_out: over.bubble_out.or(self.bubble_out),
             radius: over.radius.or(self.radius),
             font_size: over.font_size.or(self.font_size),
-            density: over.density,
-            background: over.background.clone(),
+            density: over.density.or(self.density),
+            background: over.background.clone().or_else(|| self.background.clone()),
         }
     }
 
@@ -449,8 +456,8 @@ impl Resolved {
                 .round()
                 .clamp(RADIUS_RANGE.0, RADIUS_RANGE.1) as u8,
             font_scale: appearance.font_size.unwrap_or(DEFAULT_FONT_SIZE) / DEFAULT_FONT_SIZE,
-            density: appearance.density,
-            background: appearance.background,
+            density: appearance.effective_density(),
+            background: appearance.effective_background().clone(),
             palette,
         }
     }
@@ -573,7 +580,8 @@ mod tests {
             theme: ChatThemeId::Nord,
             accent: Some([9, 9, 9]),
             radius: Some(4.0),
-            density: ChatDensity::Spacious,
+            density: Some(ChatDensity::Spacious),
+            background: Some(ChatBackground::Pattern(crate::wallpaper::Pattern::Dots)),
             ..Default::default()
         };
         let over = ChatAppearance {
@@ -585,23 +593,55 @@ mod tests {
         assert_eq!(merged.accent, Some([9, 9, 9]));
         assert_eq!(merged.radius, Some(4.0));
         assert_eq!(merged.bubble_out, Some([7, 7, 7]));
+        assert_eq!(merged.density, Some(ChatDensity::Spacious));
+        assert_eq!(
+            merged.background,
+            Some(ChatBackground::Pattern(crate::wallpaper::Pattern::Dots))
+        );
+
+        let explicit_comfortable = ChatAppearance {
+            density: Some(ChatDensity::Comfortable),
+            background: Some(ChatBackground::Theme),
+            ..Default::default()
+        };
+        assert!(!explicit_comfortable.is_default());
+        let resolved = Resolved::resolve(&Palette::dark(), &global, Some(&explicit_comfortable));
+        assert_eq!(resolved.density, ChatDensity::Comfortable);
+        assert_eq!(resolved.background, ChatBackground::Theme);
     }
 
     #[test]
     fn import_export_round_trips_and_refuses_other_versions() {
+        for background in [
+            ChatBackground::Theme,
+            ChatBackground::Solid([12, 34, 56]),
+            ChatBackground::Pattern(crate::wallpaper::Pattern::Dots),
+            ChatBackground::Image(PathBuf::from("wallpapers/custom.png")),
+        ] {
+            let appearance = ChatAppearance {
+                theme: ChatThemeId::Forest,
+                accent: Some([12, 34, 56]),
+                radius: Some(6.0),
+                density: Some(ChatDensity::Compact),
+                background: Some(background.clone()),
+                ..Default::default()
+            };
+            let json = appearance.to_json().unwrap();
+            assert_eq!(
+                ChatAppearance::from_json(&json).unwrap(),
+                appearance.sanitized(),
+                "failed JSON round-trip for {background:?}"
+            );
+        }
         let appearance = ChatAppearance {
             theme: ChatThemeId::Forest,
             accent: Some([12, 34, 56]),
             radius: Some(6.0),
-            density: ChatDensity::Compact,
-            background: ChatBackground::Pattern(crate::wallpaper::Pattern::Dots),
+            density: Some(ChatDensity::Compact),
+            background: Some(ChatBackground::Pattern(crate::wallpaper::Pattern::Dots)),
             ..Default::default()
         };
         let json = appearance.to_json().unwrap();
-        assert_eq!(
-            ChatAppearance::from_json(&json).unwrap(),
-            appearance.sanitized()
-        );
         let future = json.replace(
             &format!("\"version\": {}", CHAT_APPEARANCE_VERSION),
             "\"version\": 99",
@@ -637,13 +677,13 @@ mod tests {
 
         for density in ChatDensity::ALL {
             let appearance = ChatAppearance {
-                density,
+                density: Some(density),
                 ..Default::default()
             };
             let json = appearance.to_json().expect("serializes");
             assert_eq!(
                 ChatAppearance::from_json(&json).expect("parses").density,
-                density
+                Some(density)
             );
         }
     }

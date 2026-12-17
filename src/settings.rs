@@ -987,15 +987,50 @@ pub struct AccountSettings {
     /// This account's default conversation appearance (see
     /// [`crate::chat_theme`]). Separate from the global application
     /// theme in [`Settings::theme`]; defaults to inheriting it.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_chat_appearance_lenient")]
     pub chat_appearance: crate::chat_theme::ChatAppearance,
     /// Per-chat conversation appearance overrides, by canonical chat id.
     /// A chat absent here uses `chat_appearance`.
     #[serde(
         default,
-        skip_serializing_if = "crate::chat_theme::ChatOverrides::is_empty"
+        skip_serializing_if = "crate::chat_theme::ChatOverrides::is_empty",
+        deserialize_with = "deserialize_chat_overrides_lenient"
     )]
     pub chat_appearances: crate::chat_theme::ChatOverrides,
+}
+
+fn deserialize_chat_appearance_lenient<'de, D>(
+    deserializer: D,
+) -> Result<crate::chat_theme::ChatAppearance, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
+        log::warn!("ignoring invalid chat_appearance setting: {error}");
+        crate::chat_theme::ChatAppearance::default()
+    }))
+}
+
+fn deserialize_chat_overrides_lenient<'de, D>(
+    deserializer: D,
+) -> Result<crate::chat_theme::ChatOverrides, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = std::collections::BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    let mut out = crate::chat_theme::ChatOverrides::new();
+    for (chat, value) in raw {
+        match serde_json::from_value::<crate::chat_theme::ChatAppearance>(value) {
+            Ok(appearance) => {
+                out.insert(chat, appearance);
+            }
+            Err(error) => {
+                log::warn!("ignoring invalid per-chat appearance override: {error}");
+            }
+        }
+    }
+    Ok(out)
 }
 
 impl Default for AccountSettings {
@@ -1032,30 +1067,53 @@ impl AccountSettings {
             history_prefetch: false,
             list_filter: None,
             call_filter: None,
-            chat_appearance: crate::chat_theme::ChatAppearance::default(),
+            chat_appearance: crate::chat_theme::ChatAppearance {
+                background: settings
+                    .wallpaper_image
+                    .clone()
+                    .map(crate::chat_theme::ChatBackground::Image),
+                ..Default::default()
+            },
             chat_appearances: crate::chat_theme::ChatOverrides::new(),
         }
     }
 
     pub fn load(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
-            Ok(contents) => serde_json::from_str(&contents)
-                .map(|mut settings: Self| {
-                    // Chat appearances are clamped on the way in, so a
-                    // hand-edited file stays inside supported ranges.
-                    settings.chat_appearance =
-                        std::mem::take(&mut settings.chat_appearance).sanitized();
-                    for appearance in settings.chat_appearances.values_mut() {
-                        appearance.version = crate::chat_theme::CHAT_APPEARANCE_VERSION;
-                        let taken = std::mem::take(appearance);
-                        *appearance = taken.sanitized();
-                    }
-                    settings
-                })
-                .unwrap_or_else(|error| {
-                    log::warn!("account settings are unreadable, using the defaults: {error}");
-                    Self::default()
-                }),
+            Ok(contents) => {
+                let has_chat_appearance = serde_json::from_str::<serde_json::Value>(&contents)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .as_object()
+                            .map(|obj| obj.contains_key("chat_appearance"))
+                    })
+                    .unwrap_or(false);
+                serde_json::from_str(&contents)
+                    .map(|mut settings: Self| {
+                        if !has_chat_appearance
+                            && settings.chat_appearance.background.is_none()
+                            && let Some(path) = settings.wallpaper_image.clone()
+                        {
+                            settings.chat_appearance.background =
+                                Some(crate::chat_theme::ChatBackground::Image(path));
+                        }
+                        // Chat appearances are clamped on the way in, so a
+                        // hand-edited file stays inside supported ranges.
+                        settings.chat_appearance =
+                            std::mem::take(&mut settings.chat_appearance).sanitized();
+                        for appearance in settings.chat_appearances.values_mut() {
+                            appearance.version = crate::chat_theme::CHAT_APPEARANCE_VERSION;
+                            let taken = std::mem::take(appearance);
+                            *appearance = taken.sanitized();
+                        }
+                        settings
+                    })
+                    .unwrap_or_else(|error| {
+                        log::warn!("account settings are unreadable, using the defaults: {error}");
+                        Self::default()
+                    })
+            }
             Err(_) => Self::default(),
         }
     }
@@ -1838,5 +1896,78 @@ mod giphy_tests {
             assert_eq!(limit.applies(false), direct, "{limit:?} for direct chats");
             assert_eq!(limit.applies(true), group, "{limit:?} for groups");
         }
+    }
+
+    #[test]
+    fn invalid_chat_appearance_does_not_reset_unrelated_account_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{
+  "send_read_receipts": false,
+  "chat_appearance": {"theme": "unknown_theme"},
+  "chat_appearances": {
+    "bad@s.whatsapp.net": {"theme": "unknown_theme"},
+    "good@s.whatsapp.net": {"theme": "nord"}
+  }
+}"#,
+        )
+        .unwrap();
+        let loaded = AccountSettings::load(&path);
+        assert!(!loaded.send_read_receipts);
+        assert_eq!(
+            loaded.chat_appearance.theme,
+            crate::chat_theme::ChatThemeId::Inherit
+        );
+        assert!(!loaded.chat_appearances.contains_key("bad@s.whatsapp.net"));
+        assert_eq!(
+            loaded
+                .chat_appearances
+                .get("good@s.whatsapp.net")
+                .map(|a| a.theme),
+            Some(crate::chat_theme::ChatThemeId::Nord)
+        );
+    }
+
+    #[test]
+    fn legacy_wallpaper_image_migrates_only_when_appearance_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("legacy.json");
+        std::fs::write(
+            &legacy_path,
+            r#"{"wallpaper_image": "/tmp/custom-wall.png"}"#,
+        )
+        .unwrap();
+        let migrated = AccountSettings::load(&legacy_path);
+        assert_eq!(
+            migrated.chat_appearance.background,
+            Some(crate::chat_theme::ChatBackground::Image(
+                std::path::PathBuf::from("/tmp/custom-wall.png")
+            ))
+        );
+
+        let explicit_path = dir.path().join("explicit.json");
+        std::fs::write(
+            &explicit_path,
+            r#"{"wallpaper_image": "/tmp/custom-wall.png", "chat_appearance": {"version": 1, "background": {"kind": "theme"}}}"#,
+        )
+        .unwrap();
+        let preserved = AccountSettings::load(&explicit_path);
+        assert_eq!(
+            preserved.chat_appearance.background,
+            Some(crate::chat_theme::ChatBackground::Theme)
+        );
+
+        let from_legacy = AccountSettings::from_legacy(&Settings {
+            wallpaper_image: Some(std::path::PathBuf::from("/tmp/global-wall.png")),
+            ..Settings::default()
+        });
+        assert_eq!(
+            from_legacy.chat_appearance.background,
+            Some(crate::chat_theme::ChatBackground::Image(
+                std::path::PathBuf::from("/tmp/global-wall.png")
+            ))
+        );
     }
 }

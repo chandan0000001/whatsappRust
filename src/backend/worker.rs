@@ -9036,7 +9036,7 @@ impl Worker {
                     }
                 });
             }
-            Command::PickWallpaperImage => {
+            Command::PickWallpaperImage { chat } => {
                 let dirs = self.dirs.clone();
                 let events = self.events.clone();
                 let waker = self.waker.clone();
@@ -9053,12 +9053,20 @@ impl Worker {
                     else {
                         return;
                     };
-                    let result = crate::wallpaper::import(&path, &dirs.state);
-                    let _ = events.send(Event::WallpaperImagePicked(result));
+                    let result = match &chat {
+                        Some(chat_id) => {
+                            crate::wallpaper::import_for_chat(&path, &dirs.state, chat_id)
+                        }
+                        None => crate::wallpaper::import(&path, &dirs.state),
+                    };
+                    let _ = events.send(Event::WallpaperImagePicked { chat, result });
                     waker.wake();
                 });
             }
-            Command::RemoveWallpaperImage => crate::wallpaper::remove(&self.dirs.state),
+            Command::RemoveWallpaperImage { chat } => match chat {
+                Some(chat_id) => crate::wallpaper::remove_for_chat(&self.dirs.state, &chat_id),
+                None => crate::wallpaper::remove(&self.dirs.state),
+            },
             Command::SetProfile { name, about } => self.set_profile(name, about),
             Command::PickProfilePicture => {
                 let commands = self.commands.clone();

@@ -3762,12 +3762,17 @@ pub enum Action {
     ResetChatAppearance {
         chat: Option<String>,
     },
-    /// Asks for an image to use as the chat wallpaper.
+    /// Asks for an image to use as the account-wide chat wallpaper.
     PickWallpaperImage,
+    /// Asks for an image to use as one conversation's custom wallpaper.
+    PickChatWallpaperImage(String),
     /// Reactivates an already-stored custom wallpaper image without re-picking it.
     UseSavedWallpaperImage,
-    /// Goes back to the wallpaper colour and deletes the copied image.
+    /// Goes back to the wallpaper colour and deletes the copied account-wide image.
     RemoveWallpaperImage,
+    /// Removes one conversation's custom wallpaper image without touching
+    /// the account-wide image or other chats.
+    RemoveChatWallpaperImage(String),
     ReloadThemes,
     OpenThemesFolder,
     SettingsChanged,

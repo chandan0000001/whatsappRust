@@ -461,6 +461,24 @@ fn bounded(image: image::DynamicImage) -> image::DynamicImage {
 /// stored as JPEG, or PNG when it has transparency; a smaller one is copied as
 /// it is. Earlier copies are removed once the new one is in place.
 pub fn import(source: &Path, state: &Path) -> Result<PathBuf, String> {
+    import_with_prefix(source, state, "wallpaper")
+}
+
+/// Imports a wallpaper image scoped to a single conversation (`state/chat-wallpapers/`),
+/// keeping the account-wide wallpaper image and other chats untouched.
+pub fn import_for_chat(source: &Path, state: &Path, chat: &str) -> Result<PathBuf, String> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(chat.as_bytes());
+    let mut stem = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut stem, "{byte:02x}");
+    }
+    let dir = state.join("chat-wallpapers");
+    import_with_prefix(source, &dir, &stem)
+}
+
+fn import_with_prefix(source: &Path, dir: &Path, stem: &str) -> Result<PathBuf, String> {
     let bytes = std::fs::read(source).map_err(|error| error.to_string())?;
     let format = image::guess_format(&bytes).map_err(|_| "not an image".to_owned())?;
     let decoded =
@@ -477,10 +495,10 @@ pub fn import(source: &Path, state: &Path) -> Result<PathBuf, String> {
         };
         (bytes, extension)
     };
-    let target = state.join(format!("wallpaper.{extension}"));
+    let target = dir.join(format!("{stem}.{extension}"));
     fastframe_file::write(&target, contents).map_err(|error| error.to_string())?;
     for other in EXTENSIONS.into_iter().filter(|other| *other != extension) {
-        let _ = std::fs::remove_file(state.join(format!("wallpaper.{other}")));
+        let _ = std::fs::remove_file(dir.join(format!("{stem}.{other}")));
     }
     Ok(target)
 }
@@ -504,10 +522,27 @@ fn encode(image: &image::DynamicImage) -> Result<(Vec<u8>, &'static str), String
     Ok((contents, extension))
 }
 
-/// Deletes ZapFast's copy of the wallpaper image, whatever its extension.
+/// Deletes the account-wide copy of the wallpaper image, whatever its extension.
 pub fn remove(state: &Path) {
+    remove_with_prefix(state, "wallpaper");
+}
+
+/// Deletes one conversation's scoped custom wallpaper image without touching
+/// the account-wide wallpaper image or other conversations.
+pub fn remove_for_chat(state: &Path, chat: &str) {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(chat.as_bytes());
+    let mut stem = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut stem, "{byte:02x}");
+    }
+    remove_with_prefix(&state.join("chat-wallpapers"), &stem);
+}
+
+fn remove_with_prefix(dir: &Path, stem: &str) {
     for extension in EXTENSIONS {
-        match std::fs::remove_file(state.join(format!("wallpaper.{extension}"))) {
+        match std::fs::remove_file(dir.join(format!("{stem}.{extension}"))) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => log::debug!("could not delete the wallpaper image: {error}"),
