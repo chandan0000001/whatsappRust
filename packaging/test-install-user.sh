@@ -36,7 +36,7 @@ check_prefix() {
   local prefix="$1"
   mkdir -p "$prefix"
   bash "$script_dir/install-user.sh" "$fake" "$prefix" >/dev/null
-  local entry="$prefix/share/applications/whatsappRust.desktop"
+  local entry="$prefix/share/applications/io.github.chandan0000001.whatsappRust.desktop"
   test -s "$entry"
   test -s "$prefix/share/icons/hicolor/scalable/apps/whatsappRust.svg"
 
@@ -81,7 +81,7 @@ test ! -e "$work/elsewhere" || { echo "wrote into XDG_DATA_HOME despite a prefix
 
 # A relative prefix becomes absolute, since a launcher cannot resolve it.
 (cd "$work" && bash "$script_dir/install-user.sh" "$fake" relative >/dev/null)
-grep -qxF "Exec=\"$work/relative/bin/whatsappRust\" %U" "$work/relative/share/applications/whatsappRust.desktop" || {
+grep -qxF "Exec=\"$work/relative/bin/whatsappRust\" %U" "$work/relative/share/applications/io.github.chandan0000001.whatsappRust.desktop" || {
   echo "a relative prefix left a relative Exec" >&2
   exit 1
 }

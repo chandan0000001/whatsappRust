@@ -81,18 +81,18 @@ EXEC_PATH="$installed" awk '
     next
   }
   { print }
-' "$here/applications/whatsappRust.desktop" > "$apps_dir/whatsappRust.desktop"
+' "$here/applications/io.github.chandan0000001.whatsappRust.desktop" > "$apps_dir/io.github.chandan0000001.whatsappRust.desktop"
 
 # desktop-file-validate rejects the `\\` that a literal backslash in a quoted
 # Exec must use, so a prefix containing one is installed without that check
 # rather than failing the install on a valid entry.
 if command -v desktop-file-validate >/dev/null 2>&1 && [[ "$installed" != *\\* ]]; then
-  desktop-file-validate "$apps_dir/whatsappRust.desktop"
+  desktop-file-validate "$apps_dir/io.github.chandan0000001.whatsappRust.desktop"
 fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$apps_dir" 2>/dev/null || true
 fi
 
 echo "Installed $installed"
-echo "Installed $apps_dir/whatsappRust.desktop (Exec=\"$installed\")"
+echo "Installed $apps_dir/io.github.chandan0000001.whatsappRust.desktop (Exec=\"$installed\")"
 echo "whatsappRust now opens from the application launcher."
