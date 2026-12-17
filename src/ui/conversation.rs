@@ -3545,6 +3545,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
     // The first row's top this frame, and the row named by `keep_place`, kept
     // so older history inserted above the reader can be compensated exactly.
     let mut first_row_top: Option<(String, f32)> = None;
+    let mut visible_top: Option<String> = None;
     let mut keep_top = None;
     let mut keep_drawn_top = None;
     // Whether this pass put the reader back on the row older history pushed
@@ -3833,6 +3834,9 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                             || estimated_height(message, layout_width, new_day, here),
                             |row| row.height,
                         );
+                        if visible_top.is_none() && before + height >= viewport.top() {
+                            visible_top = Some(message.id.clone());
+                        }
                         // A pass redone after the offset followed rows that
                         // grew keeps to the rows it laid out before (and any
                         // now on screen): measuring rows the shift brought
@@ -4785,7 +4789,8 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
     // in: the row the reader was looking at is the one to hold in place.
     // Remember the top row just drawn: background trimming (no
     // frame runs while minimized) anchors on it.
-    conversation.viewport_top = first_row_top.as_ref().map(|(id, _)| id.clone());
+    conversation.viewport_top =
+        visible_top.or_else(|| first_row_top.as_ref().map(|(id, _)| id.clone()));
     ui.ctx().data_mut(|data| match first_row_top {
         Some((id, top)) => {
             data.insert_temp(first_top_id, (id, top));

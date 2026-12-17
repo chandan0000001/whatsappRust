@@ -478,12 +478,29 @@ impl Conversation {
                     self.messages.drain(..count);
                     self.complete = false;
                 } else {
-                    self.messages.drain(len - count..);
+                    let existing_gap = self.gap_after.take();
+                    let keep_end = len - count;
+                    let gap_kept = existing_gap.and_then(|(gap_ts, gap_id)| {
+                        let gap_pos = self
+                            .messages
+                            .iter()
+                            .position(|message| message.id == gap_id);
+                        let still_earlier = match gap_pos {
+                            Some(pos) => pos + 1 < keep_end,
+                            None => self
+                                .messages
+                                .get(keep_end.saturating_sub(1))
+                                .is_some_and(|new_last| gap_ts < new_last.timestamp),
+                        };
+                        still_earlier.then_some((gap_ts, gap_id))
+                    });
+                    self.messages.drain(keep_end..);
                     self.has_newer = true;
-                    self.gap_after = self
-                        .messages
-                        .last()
-                        .map(|last| (last.timestamp, last.id.clone()));
+                    self.gap_after = gap_kept.or_else(|| {
+                        self.messages
+                            .last()
+                            .map(|last| (last.timestamp, last.id.clone()))
+                    });
                 }
                 for id in &ids {
                     self.rows.remove(id);
@@ -5010,213 +5027,47 @@ impl App {
                 older,
                 complete,
             } => {
-                // A call filed while the Calls page is open joins its list.
-                if live
-                    && self.page == Page::Calls
-                    && messages
-                        .iter()
-                        .any(|message| matches!(message.content, Content::Call { .. }))
-                {
-                    self.backend.send(Command::LoadCallLog);
+                self.apply_history_messages(chat, messages, older, complete, live);
+            }
+            Event::HistoryPage {
+                chat,
+                generation,
+                messages,
+                older,
+                complete,
+            } => {
+                if generation != self.account().conversation_generation(&chat) {
+                    return;
                 }
-                let is_open = self.open_chat.as_deref() == Some(chat.as_str());
-                let retain_all = self.retain_all_conversations;
-                let settling = is_open && self.scroll_anchor.is_some();
-                let scroll_anchor = self.scroll_anchor.clone();
-                let account_id = self.account().id.clone();
-                let should_animate_live = live
-                    && is_open
-                    && !older
-                    && !self.syncing
-                    && !self.window_hidden
-                    && !self.app_lock.is_locked();
-                let was_at_bottom = self.at_bottom;
-                let (was_empty, messages_empty, bare, live_new_ids, live_media_ids) = {
-                    let conversation = self.conversations.entry(chat.clone()).or_default();
-                    let was_empty = conversation.messages.is_empty();
-                    let messages_empty = messages.is_empty();
-                    let mut live_new_ids = Vec::new();
-                    let mut live_media_ids = Vec::new();
-                    if should_animate_live && !was_empty {
-                        for message in &messages {
-                            if (message.from_me || was_at_bottom)
-                                && conversation.message(&message.id).is_none()
-                            {
-                                live_new_ids.push(message.id.clone());
-                                if matches!(
-                                    message.content,
-                                    Content::Sticker { .. } | Content::Video { gif: true, .. }
-                                ) {
-                                    live_media_ids.push(message.id.clone());
-                                }
-                            }
-                        }
-                    }
-                    if older && !messages.is_empty() {
-                        conversation.phone_delivered = true;
-                    }
-                    // Live-tail separation: while the reader is away
-                    // from the newest end (or the window is hidden on
-                    // an old viewport) and the resident window is
-                    // already full, new arrivals stay in the archive
-                    // only — merging them would grow the resident set
-                    // without bound and could drop the pages being
-                    // read. The worker persists before emitting, so
-                    // nothing is lost: `has_newer`/`gap_after` page
-                    // them back in contiguously on scroll-down.
-                    // Own sends and edits of resident messages always
-                    // merge.
-                    let skip_live_tail = !older
-                        && !was_empty
-                        && !retain_all
-                        && conversation.over_resident_limits()
-                        && {
-                            let anchor_idx = conversation
-                                .viewport_top
-                                .as_deref()
-                                .or(scroll_anchor.as_deref())
-                                .and_then(|id| {
-                                    conversation
-                                        .messages
-                                        .iter()
-                                        .position(|message| message.id == id)
-                                });
-                            let at_newest = anchor_idx.is_none_or(|index| {
-                                index >= conversation.messages.len().saturating_sub(PAGE)
-                            });
-                            !at_newest
-                                && messages.iter().all(|message| {
-                                    !message.from_me && conversation.message(&message.id).is_none()
-                                })
-                        };
-                    if skip_live_tail {
-                        conversation.has_newer = true;
-                        if conversation.gap_after.is_none() {
-                            conversation.gap_after = conversation
-                                .messages
-                                .last()
-                                .map(|last| (last.timestamp, last.id.clone()));
-                        }
-                    } else {
-                        // If newer pages were evicted, remember the last
-                        // contiguous resident key before this merge: a
-                        // live arrival beyond the gap must not become
-                        // the pagination cursor.
-                        let gap_key = if conversation.has_newer && conversation.gap_after.is_none()
-                        {
-                            conversation
-                                .messages
-                                .last()
-                                .map(|last| (last.timestamp, last.id.clone()))
-                        } else {
-                            None
-                        };
-                        conversation.merge(messages, older);
-                        if older {
-                            conversation.loading_older = false;
-                            conversation.complete = complete;
-                        } else if was_empty {
-                            conversation.complete = complete;
-                            // A fresh newest page: nothing newer is missing.
-                            conversation.has_newer = false;
-                            conversation.gap_after = None;
-                        }
-                        if conversation.gap_after.is_none()
-                            && let Some(key) = gap_key
-                        {
-                            conversation.gap_after = Some(key);
-                        }
-                    }
-                    if !retain_all && !settling {
-                        // Bound now, not only when drawn: a hidden or
-                        // minimized window gets no frame to trim in,
-                        // and arrivals must not accumulate unbounded.
-                        // The anchor is the last drawn viewport top
-                        // for the open chat (its scroll position is
-                        // preserved either way: trimming only drops
-                        // the end opposite the anchor's end), and the
-                        // newest end for chats off screen. A jump
-                        // still settling defers to the view's trim.
-                        let anchor = if is_open {
-                            conversation
-                                .viewport_top
-                                .clone()
-                                .or_else(|| scroll_anchor.clone())
-                        } else {
-                            None
-                        };
-                        conversation
-                            .trim_to_window(anchor.as_deref(), &std::collections::HashSet::new());
-                    }
-                    // Request phone history when sync created a chat without messages.
-                    let bare = !older && complete && conversation.messages.is_empty();
-                    (
-                        was_empty,
-                        messages_empty,
-                        bare,
-                        live_new_ids,
-                        live_media_ids,
-                    )
-                };
-                for id in live_new_ids {
-                    self.motion
-                        .borrow_mut()
-                        .queue_entrance(&account_id, &chat, &id);
+                self.apply_history_messages(chat, messages, older, complete, live);
+            }
+            Event::HistoryPageFailed {
+                chat,
+                generation,
+                older,
+                error,
+            } => {
+                if generation != self.account().conversation_generation(&chat) {
+                    return;
                 }
-                for id in live_media_ids {
-                    self.motion
-                        .borrow_mut()
-                        .queue_autoplay(&account_id, &chat, &id);
+                if older && let Some(conversation) = self.conversations.get_mut(&chat) {
+                    conversation.loading_older = false;
                 }
-                self.account_mut().touch_conversation(&chat);
-                // A message that arrives while the viewer is open joins its album.
-                if !older {
-                    self.refresh_viewer_album(&chat);
-                }
-                // A replied message the keys wait for is in the chat on
-                // screen; another account's chat of the same id is not it.
-                if live && (older || was_empty) {
-                    self.settle_pending_follow(&chat, messages_empty, complete);
-                }
-                if live && self.open_chat.as_deref() == Some(chat.as_str()) {
-                    if !older && (self.at_bottom || was_empty) {
-                        self.scroll_to_bottom = true;
-                    }
-                    if bare {
-                        self.fetch_older(&chat, false);
-                    }
-                    // After the first page, load toward a pending search anchor once.
-                    if !older && let Some(anchor) = self.scroll_anchor.clone() {
-                        let load = self.conversations.get_mut(&chat).and_then(|conversation| {
-                            if conversation.message(&anchor).is_none()
-                                && !conversation.loading_older
-                            {
-                                conversation.messages.first().map(|oldest| {
-                                    conversation.loading_older = true;
-                                    (oldest.timestamp, oldest.id.clone())
-                                })
-                            } else {
-                                None
-                            }
-                        });
-                        if let Some(before) = load {
-                            self.backend.send(Command::LoadUntil {
-                                chat,
-                                id: anchor,
-                                before,
-                            });
-                        }
-                    }
-                }
+                self.apply_backend_event(Event::Error(error), live);
             }
             Event::NewerMessages {
                 chat,
+                generation,
                 messages,
                 complete,
             } => {
+                if generation != self.account().conversation_generation(&chat) {
+                    return;
+                }
                 let is_open = self.open_chat.as_deref() == Some(chat.as_str());
                 let retain_all = self.retain_all_conversations;
                 let settling = is_open && self.scroll_anchor.is_some();
+                let protected = self.protected_message_ids(&chat);
                 {
                     let conversation = self.conversations.entry(chat.clone()).or_default();
                     conversation.loading_newer = false;
@@ -5234,11 +5085,23 @@ impl App {
                         } else {
                             None
                         };
-                        conversation
-                            .trim_to_window(anchor.as_deref(), &std::collections::HashSet::new());
+                        conversation.trim_to_window(anchor.as_deref(), &protected);
                     }
                 }
                 self.account_mut().touch_conversation(&chat);
+            }
+            Event::NewerMessagesFailed {
+                chat,
+                generation,
+                error,
+            } => {
+                if generation != self.account().conversation_generation(&chat) {
+                    return;
+                }
+                if let Some(conversation) = self.conversations.get_mut(&chat) {
+                    conversation.loading_newer = false;
+                }
+                self.apply_backend_event(Event::Error(error), live);
             }
             Event::ChatShared { request, result } => {
                 // Only the answer to the request being waited for counts:
@@ -6298,7 +6161,14 @@ impl App {
                 };
                 self.toast_error(shown);
             }
-            Event::HistoryUnavailable { chat, error } => {
+            Event::HistoryUnavailable {
+                chat,
+                generation,
+                error,
+            } => {
+                if generation != self.account().conversation_generation(&chat) {
+                    return;
+                }
                 // The replied message's own request, asked before this
                 // answer came, failed: its wait ends, and the error alone is
                 // said. Another request's answer leaves the wait as an empty
@@ -6309,8 +6179,9 @@ impl App {
                         .as_ref()
                         .is_some_and(|pending| pending.chat == chat && pending.asked);
                 self.apply_backend_event(
-                    Event::Messages {
+                    Event::HistoryPage {
                         chat,
+                        generation,
                         messages: Vec::new(),
                         older: true,
                         complete: false,
@@ -6356,6 +6227,214 @@ impl App {
         // A hidden account's events never touch the window's selection.
         if !self.events_hidden {
             self.prune_selection();
+        }
+    }
+
+    fn protected_message_ids(&self, chat: &str) -> HashSet<String> {
+        let mut protected = HashSet::new();
+        if !self.events_hidden {
+            if let Some((sel_chat, ids)) = &self.selection
+                && sel_chat == chat
+            {
+                protected.extend(ids.iter().cloned());
+            }
+            if self.open_chat.as_deref() == Some(chat) {
+                if let Some(anchor) = &self.scroll_anchor {
+                    protected.insert(anchor.clone());
+                }
+                if let Some(edit) = &self.editing {
+                    protected.insert(edit.clone());
+                }
+                if let Some(reply) = &self.reply_to
+                    && reply.source_chat(chat) == chat
+                {
+                    protected.insert(reply.id.clone());
+                }
+                if let Some((target_chat, id)) = &self.reaction_target
+                    && target_chat == chat
+                {
+                    protected.insert(id.clone());
+                }
+            }
+            if let Some(jump) = &self.jump_highlight
+                && jump.chat == chat
+            {
+                protected.insert(jump.message.clone());
+            }
+        }
+        protected
+    }
+
+    fn apply_history_messages(
+        &mut self,
+        chat: ChatId,
+        messages: Vec<Message>,
+        older: bool,
+        complete: bool,
+        live: bool,
+    ) {
+        if live
+            && self.page == Page::Calls
+            && messages
+                .iter()
+                .any(|message| matches!(message.content, Content::Call { .. }))
+        {
+            self.backend.send(Command::LoadCallLog);
+        }
+        let is_open = self.open_chat.as_deref() == Some(chat.as_str());
+        let retain_all = self.retain_all_conversations;
+        let settling = is_open && self.scroll_anchor.is_some();
+        let scroll_anchor = self.scroll_anchor.clone();
+        let account_id = self.account().id.clone();
+        let protected = self.protected_message_ids(&chat);
+        let should_animate_live = live
+            && is_open
+            && !older
+            && !self.syncing
+            && !self.window_hidden
+            && !self.app_lock.is_locked();
+        let was_at_bottom = self.at_bottom;
+        let (was_empty, messages_empty, bare, live_new_ids, live_media_ids) = {
+            let conversation = self.conversations.entry(chat.clone()).or_default();
+            let was_empty = conversation.messages.is_empty();
+            let messages_empty = messages.is_empty();
+            let mut live_new_ids = Vec::new();
+            let mut live_media_ids = Vec::new();
+            if should_animate_live && !was_empty {
+                for message in &messages {
+                    if (message.from_me || was_at_bottom)
+                        && conversation.message(&message.id).is_none()
+                    {
+                        live_new_ids.push(message.id.clone());
+                        if matches!(
+                            message.content,
+                            Content::Sticker { .. } | Content::Video { gif: true, .. }
+                        ) {
+                            live_media_ids.push(message.id.clone());
+                        }
+                    }
+                }
+            }
+            if older && !messages.is_empty() {
+                conversation.phone_delivered = true;
+            }
+            let skip_live_tail =
+                !older && !was_empty && !retain_all && conversation.over_resident_limits() && {
+                    let anchor_idx = conversation
+                        .viewport_top
+                        .as_deref()
+                        .or(scroll_anchor.as_deref())
+                        .and_then(|id| {
+                            conversation
+                                .messages
+                                .iter()
+                                .position(|message| message.id == id)
+                        });
+                    let at_newest = anchor_idx.is_none_or(|index| {
+                        index >= conversation.messages.len().saturating_sub(PAGE)
+                    });
+                    !at_newest
+                        && messages.iter().all(|message| {
+                            !message.from_me && conversation.message(&message.id).is_none()
+                        })
+                };
+            if skip_live_tail {
+                conversation.has_newer = true;
+                if conversation.gap_after.is_none() {
+                    conversation.gap_after = conversation
+                        .messages
+                        .last()
+                        .map(|last| (last.timestamp, last.id.clone()));
+                }
+            } else {
+                let gap_key = if conversation.has_newer && conversation.gap_after.is_none() {
+                    conversation
+                        .messages
+                        .last()
+                        .map(|last| (last.timestamp, last.id.clone()))
+                } else {
+                    None
+                };
+                conversation.merge(messages, older);
+                if older {
+                    conversation.loading_older = false;
+                    conversation.complete = complete;
+                } else if was_empty {
+                    conversation.complete = complete;
+                    conversation.has_newer = false;
+                    conversation.gap_after = None;
+                }
+                if conversation.gap_after.is_none()
+                    && let Some(key) = gap_key
+                {
+                    conversation.gap_after = Some(key);
+                }
+            }
+            if !retain_all && !settling {
+                let anchor = if is_open {
+                    conversation
+                        .viewport_top
+                        .clone()
+                        .or_else(|| scroll_anchor.clone())
+                } else {
+                    None
+                };
+                conversation.trim_to_window(anchor.as_deref(), &protected);
+            }
+            let bare = !older && complete && conversation.messages.is_empty();
+            (
+                was_empty,
+                messages_empty,
+                bare,
+                live_new_ids,
+                live_media_ids,
+            )
+        };
+        for id in live_new_ids {
+            self.motion
+                .borrow_mut()
+                .queue_entrance(&account_id, &chat, &id);
+        }
+        for id in live_media_ids {
+            self.motion
+                .borrow_mut()
+                .queue_autoplay(&account_id, &chat, &id);
+        }
+        self.account_mut().touch_conversation(&chat);
+        if !older {
+            self.refresh_viewer_album(&chat);
+        }
+        if live && (older || was_empty) {
+            self.settle_pending_follow(&chat, messages_empty, complete);
+        }
+        if live && self.open_chat.as_deref() == Some(chat.as_str()) {
+            if !older && (self.at_bottom || was_empty) {
+                self.scroll_to_bottom = true;
+            }
+            if bare {
+                self.fetch_older(&chat, false);
+            }
+            if !older && let Some(anchor) = self.scroll_anchor.clone() {
+                let generation = self.account().conversation_generation(&chat);
+                let load = self.conversations.get_mut(&chat).and_then(|conversation| {
+                    if conversation.message(&anchor).is_none() && !conversation.loading_older {
+                        conversation.messages.first().map(|oldest| {
+                            conversation.loading_older = true;
+                            (oldest.timestamp, oldest.id.clone())
+                        })
+                    } else {
+                        None
+                    }
+                });
+                if let Some(before) = load {
+                    self.backend.send(Command::LoadUntil {
+                        chat,
+                        id: anchor,
+                        before,
+                        generation,
+                    });
+                }
+            }
         }
     }
 
@@ -6501,6 +6580,7 @@ impl App {
                 self.notifications.clear_account(&account);
                 self.chats.clear();
                 self.conversations.clear();
+                self.account_mut().reset_conversation_generations();
                 self.contacts.clear();
                 self.avatars.clear();
                 self.starred.clear();
@@ -6750,6 +6830,7 @@ impl App {
         self.search_hits
             .retain(|message| message.chat != id || message.timestamp > through);
         // Nothing earlier is left here, and the phone no longer has it either.
+        self.account_mut().bump_conversation_generation(id);
         let open = self.open_chat.as_deref() == Some(id);
         let editing = self.editing.clone();
         let reply = self.reply_to.clone();
@@ -6766,6 +6847,10 @@ impl App {
             conversation.complete = true;
             conversation.phone_exhausted = true;
             conversation.loading_older = false;
+            conversation.loading_newer = false;
+            conversation.has_newer = false;
+            conversation.gap_after = None;
+            conversation.keep_place = None;
             (
                 editing
                     .as_ref()
@@ -7518,15 +7603,18 @@ impl App {
             }
         };
         if request {
+            let generation = self.account().conversation_generation(chat);
             self.backend.send(Command::LoadChat {
                 chat: chat.to_owned(),
                 before: None,
+                generation,
             });
             self.backend.send(Command::LoadPins(chat.to_owned()));
         }
     }
 
     pub fn load_older(&mut self, chat: &str, explicit: bool) {
+        let generation = self.accounts[self.active].conversation_generation(chat);
         let account = &mut self.accounts[self.active];
         let Some(conversation) = account.conversations.get_mut(chat) else {
             return;
@@ -7547,6 +7635,7 @@ impl App {
         account.backend.send(Command::LoadChat {
             chat: chat.to_owned(),
             before: Some(before),
+            generation,
         });
     }
 
@@ -7554,6 +7643,7 @@ impl App {
     /// were evicted, debounced by `loading_newer` (cleared when the
     /// page lands or the chat errors).
     pub fn fetch_newer(&mut self, chat: &str) {
+        let generation = self.accounts[self.active].conversation_generation(chat);
         let account = &mut self.accounts[self.active];
         let Some(conversation) = account.conversations.get_mut(chat) else {
             return;
@@ -7575,6 +7665,7 @@ impl App {
         account.backend.send(Command::LoadNewer {
             chat: chat.to_owned(),
             after: Some(after),
+            generation,
         });
     }
 
@@ -7588,6 +7679,7 @@ impl App {
     /// target from there.
     pub fn reload_newest_window(&mut self, chat: &str) {
         let account = &mut self.accounts[self.active];
+        account.bump_conversation_generation(chat);
         if let Some(conversation) = account.conversations.get_mut(chat) {
             let kept: Vec<Message> = conversation
                 .messages
@@ -10046,10 +10138,12 @@ impl App {
                         answered: false,
                     });
                 } else if let Some(before) = load {
+                    let generation = self.account().conversation_generation(&chat);
                     self.backend.send(Command::LoadUntil {
                         chat,
                         id: message,
                         before,
+                        generation,
                     });
                 }
             }
@@ -14146,10 +14240,12 @@ impl App {
         let Some(before) = load else {
             return false;
         };
+        let generation = self.account().conversation_generation(chat);
         self.backend.send(Command::LoadUntil {
             chat: chat.to_owned(),
             id: id.to_owned(),
             before,
+            generation,
         });
         true
     }
@@ -25187,6 +25283,7 @@ mod tests {
         app.apply_backend_event(
             crate::backend::Event::NewerMessages {
                 chat: chat.clone(),
+                generation: 0,
                 messages: page,
                 complete: false,
             },
@@ -25503,6 +25600,7 @@ mod tests {
         app.apply_backend_event(
             crate::backend::Event::NewerMessages {
                 chat: chat_a.clone(),
+                generation: 0,
                 messages: refill,
                 complete: true,
             },
@@ -25585,6 +25683,170 @@ mod tests {
         );
         assert!(conversation.messages.len() <= MAX_RESIDENT_MESSAGES + PAGE);
         assert!(conversation.messages.first().unwrap().id == "m00000");
+    }
+
+    #[test]
+    fn delayed_history_reply_from_evicted_chat_or_reloaded_window_is_rejected() {
+        let mut app = production_app();
+        let (backend, mut commands, _) = crate::backend::Backend::recording_with_events();
+        app.backend = backend;
+        let chat_a: crate::model::ChatId = "a@s.whatsapp.net".into();
+        app.accounts[0].open_chat = Some(chat_a.clone());
+        app.ensure_loaded(&chat_a);
+        app.accounts[0].touch_conversation(&chat_a);
+        let first_cmd = commands.try_recv().unwrap();
+        let initial_gen = match first_cmd {
+            crate::backend::Command::LoadChat { generation, .. } => generation,
+            other => panic!("expected LoadChat, got {other:?}"),
+        };
+
+        // Open 9 other chats so chat A is evicted cleanly.
+        for idx in 1..=crate::account::MAX_RETAINED_CONVERSATIONS + 1 {
+            let other: crate::model::ChatId = format!("other-{idx}@s.whatsapp.net");
+            app.accounts[0].open_chat = Some(other.clone());
+            app.accounts[0]
+                .conversations
+                .entry(other.clone())
+                .or_default()
+                .merge(numbered_messages(&other, 0..10), false);
+            app.accounts[0].touch_conversation(&other);
+            app.accounts[0].evict_conversations(Some(&other));
+        }
+        assert!(!app.accounts[0].conversations.contains_key(&chat_a));
+
+        // Delayed older reply from before eviction must not recreate chat A with `requested = false`.
+        app.apply_backend_event(
+            crate::backend::Event::HistoryPage {
+                chat: chat_a.clone(),
+                generation: initial_gen,
+                messages: numbered_messages(&chat_a, 0..60),
+                older: true,
+                complete: true,
+            },
+            true,
+        );
+        assert!(!app.accounts[0].conversations.contains_key(&chat_a));
+
+        // Reloading the newest window also bumps generation so a delayed NewerMessages cannot overwrite.
+        app.accounts[0].open_chat = Some(chat_a.clone());
+        let reload_gen = app.accounts[0].conversation_generation(&chat_a);
+        {
+            let conv = app.accounts[0]
+                .conversations
+                .entry(chat_a.clone())
+                .or_default();
+            conv.merge(numbered_messages(&chat_a, 100..200), false);
+            conv.has_newer = true;
+            conv.gap_after = Some((1_700_000_199, "m00199".into()));
+        }
+        app.reload_newest_window(&chat_a);
+        app.apply_backend_event(
+            crate::backend::Event::NewerMessages {
+                chat: chat_a.clone(),
+                generation: reload_gen,
+                messages: numbered_messages(&chat_a, 200..220),
+                complete: true,
+            },
+            true,
+        );
+        assert!(
+            app.accounts[0].conversations[&chat_a]
+                .message("m00200")
+                .is_none(),
+            "stale NewerMessages after reload_newest_window must be ignored"
+        );
+    }
+
+    #[test]
+    fn back_trim_preserves_earlier_gap_after_cursor_across_vacancy_and_live_sends() {
+        let mut conv = Conversation::default();
+        conv.merge(numbered_messages("peer@s.whatsapp.net", 0..1200), false);
+        conv.viewport_top = Some("m00000".into());
+        conv.has_newer = true;
+        conv.gap_after = Some((1_700_000_999, "m00999".into()));
+
+        // Delete one resident row before the gap, then simulate two own sends arriving past it.
+        conv.messages.retain(|m| m.id != "m00500");
+        assert_eq!(conv.messages.len(), 1199);
+        let send1 = message("peer@s.whatsapp.net", "send-1", 1_700_002_001);
+        let send2 = message("peer@s.whatsapp.net", "send-2", 1_700_002_002);
+        conv.merge(vec![send1, send2], false);
+        assert_eq!(conv.messages.len(), 1201);
+
+        // Trimming back from the tail drops beyond `gap_after` while keeping the earlier `gap_after`.
+        let dropped = conv.trim_to_window(Some("m00000"), &Default::default());
+        assert!(dropped > 0);
+        assert!(conv.has_newer);
+        assert_eq!(
+            conv.gap_after,
+            Some((1_700_000_999, "m00999".into())),
+            "gap_after must never advance past the earlier existing gap"
+        );
+    }
+
+    #[test]
+    fn newer_messages_failed_and_chat_cleared_preserve_window_invariants() {
+        let mut app = production_app();
+        let chat: crate::model::ChatId = "peer@s.whatsapp.net".into();
+        let gen0 = app.accounts[0].conversation_generation(&chat);
+        {
+            let conv = app.accounts[0]
+                .conversations
+                .entry(chat.clone())
+                .or_default();
+            conv.merge(numbered_messages(&chat, 0..100), false);
+            conv.has_newer = true;
+            conv.loading_newer = true;
+            conv.gap_after = Some((1_700_000_099, "m00099".into()));
+        }
+        app.apply_backend_event(
+            crate::backend::Event::NewerMessagesFailed {
+                chat: chat.clone(),
+                generation: gen0,
+                error: "read failure".into(),
+            },
+            true,
+        );
+        let conv = &app.accounts[0].conversations[&chat];
+        assert!(!conv.loading_newer);
+        assert!(conv.has_newer);
+        assert_eq!(conv.gap_after, Some((1_700_000_099, "m00099".into())));
+
+        // Clearing the chat resets newer paging flags and bumps conversation generation.
+        app.handle_chat_cleared(&chat, 1_700_000_500, true);
+        let conv = &app.accounts[0].conversations[&chat];
+        assert!(!conv.has_newer);
+        assert!(!conv.loading_newer);
+        assert_eq!(conv.gap_after, None);
+        assert_ne!(app.accounts[0].conversation_generation(&chat), gen0);
+    }
+
+    #[test]
+    fn event_driven_trim_protects_selection_and_jump_highlight() {
+        let mut app = production_app();
+        let chat: crate::model::ChatId = "peer@s.whatsapp.net".into();
+        app.accounts[0].open_chat = Some(chat.clone());
+        app.selection = Some((chat.clone(), vec!["m00005".into()]));
+        app.jump_highlight = Some(JumpHighlight {
+            chat: chat.clone(),
+            message: "m00010".into(),
+            since: None,
+        });
+        let protected = app.protected_message_ids(&chat);
+        assert!(protected.contains("m00005"));
+        assert!(protected.contains("m00010"));
+
+        app.apply_history_messages(
+            chat.clone(),
+            numbered_messages(&chat, 0..1500),
+            false,
+            false,
+            true,
+        );
+        let conv = &app.accounts[0].conversations[&chat];
+        // Selection/jump at the oldest end blocks draining those oldest rows even with newest viewport.
+        assert!(conv.message("m00005").is_some());
+        assert!(conv.message("m00010").is_some());
     }
 
     /// Retention probe (perf audit F2), tightened by the fix: before

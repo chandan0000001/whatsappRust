@@ -9354,6 +9354,7 @@ mod tests {
             on.events
                 .send(crate::backend::Event::HistoryUnavailable {
                     chat: on.chat.clone(),
+                    generation: on.app.account().conversation_generation(&on.chat),
                     error: error.into(),
                 })
                 .unwrap();
@@ -28213,7 +28214,11 @@ mod long_chat_tests {
             use crate::backend::{Command, Event};
             while let Ok(command) = commands.try_recv() {
                 match command {
-                    Command::LoadChat { chat, before } => {
+                    Command::LoadChat {
+                        chat,
+                        before,
+                        generation,
+                    } => {
                         let mut messages = archive
                             .messages(
                                 &chat,
@@ -28225,14 +28230,19 @@ mod long_chat_tests {
                         if !complete {
                             messages.remove(0);
                         }
-                        let _ = events.send(Event::Messages {
+                        let _ = events.send(Event::HistoryPage {
                             chat,
+                            generation,
                             messages,
                             older: before.is_some(),
                             complete,
                         });
                     }
-                    Command::LoadNewer { chat, after } => {
+                    Command::LoadNewer {
+                        chat,
+                        after,
+                        generation,
+                    } => {
                         let mut messages = archive
                             .messages_after(
                                 &chat,
@@ -28246,11 +28256,17 @@ mod long_chat_tests {
                         }
                         let _ = events.send(Event::NewerMessages {
                             chat,
+                            generation,
                             messages,
                             complete,
                         });
                     }
-                    Command::LoadUntil { chat, id, before } => match archive.message(&chat, &id) {
+                    Command::LoadUntil {
+                        chat,
+                        id,
+                        before,
+                        generation,
+                    } => match archive.message(&chat, &id) {
                         Ok(Some(target)) => {
                             let messages = archive
                                 .messages_range(
@@ -28260,8 +28276,9 @@ mod long_chat_tests {
                                     2000,
                                 )
                                 .unwrap();
-                            let _ = events.send(Event::Messages {
+                            let _ = events.send(Event::HistoryPage {
                                 chat,
+                                generation,
                                 messages,
                                 older: true,
                                 complete: false,
@@ -28270,6 +28287,7 @@ mod long_chat_tests {
                         _ => {
                             let _ = events.send(Event::HistoryUnavailable {
                                 chat,
+                                generation,
                                 error: "not stored".into(),
                             });
                         }

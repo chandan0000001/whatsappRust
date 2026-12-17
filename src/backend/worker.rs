@@ -1848,11 +1848,11 @@ impl wa_events::EventHandler for UiEvents {
 #[derive(Clone, Debug, PartialEq)]
 enum WithheldPage {
     /// `Command::LoadChat`.
-    Page(ChatId, Option<super::PageKey>),
+    Page(ChatId, Option<super::PageKey>, u64),
     /// `Command::LoadNewer`.
-    NewerPage(ChatId, Option<super::PageKey>),
+    NewerPage(ChatId, Option<super::PageKey>, u64),
     /// `Command::LoadUntil`.
-    Until(ChatId, String, super::PageKey),
+    Until(ChatId, String, super::PageKey, u64),
     /// `Command::ListChatShared`, with its request.
     Media(ChatId, u64),
 }
@@ -2489,6 +2489,11 @@ impl Worker {
                     | Event::ChatHits { .. }
                     | Event::ChatUpdated(_)
                     | Event::Messages { .. }
+                    | Event::HistoryPage { .. }
+                    | Event::HistoryPageFailed { .. }
+                    | Event::NewerMessages { .. }
+                    | Event::NewerMessagesFailed { .. }
+                    | Event::HistoryUnavailable { .. }
                     | Event::MessageUpdated(_)
                     | Event::Incoming { .. }
                     | Event::Contacts(_)
@@ -4163,9 +4168,15 @@ impl Worker {
         // chat list they belong to has been sent.
         for page in std::mem::take(&mut self.withheld_pages) {
             match page {
-                WithheldPage::Page(chat, before) => self.send_page(&chat, before),
-                WithheldPage::NewerPage(chat, after) => self.send_newer_page(&chat, after),
-                WithheldPage::Until(chat, id, before) => self.load_until(chat, id, before),
+                WithheldPage::Page(chat, before, generation) => {
+                    self.send_page(&chat, before, generation);
+                }
+                WithheldPage::NewerPage(chat, after, generation) => {
+                    self.send_newer_page(&chat, after, generation);
+                }
+                WithheldPage::Until(chat, id, before, generation) => {
+                    self.load_until(chat, id, before, generation);
+                }
                 WithheldPage::Media(chat, request) => self.load_chat_media(chat, request),
             }
         }
@@ -8564,8 +8575,16 @@ impl Worker {
                     self.pump_read_sync();
                 }
             }
-            Command::LoadChat { chat, before } => self.load_chat(chat, before),
-            Command::LoadNewer { chat, after } => self.send_newer_page(&chat, after),
+            Command::LoadChat {
+                chat,
+                before,
+                generation,
+            } => self.load_chat(chat, before, generation),
+            Command::LoadNewer {
+                chat,
+                after,
+                generation,
+            } => self.send_newer_page(&chat, after, generation),
             Command::SetChatExportAllowed(allowed) => {
                 self.chat_export.allowed = allowed;
                 if !allowed {
@@ -8597,7 +8616,12 @@ impl Worker {
             Command::SetHistoryPrefetch { on, focused } => {
                 self.prefetch.configure(on, focused);
             }
-            Command::LoadUntil { chat, id, before } => self.load_until(chat, id, before),
+            Command::LoadUntil {
+                chat,
+                id,
+                before,
+                generation,
+            } => self.load_until(chat, id, before, generation),
             Command::SearchMessages { query } => self.search_messages(query),
             Command::SearchChatMessages {
                 chat,
@@ -11859,8 +11883,8 @@ impl Worker {
         }
     }
 
-    fn load_chat(&mut self, chat: ChatId, before: Option<super::PageKey>) {
-        self.send_page(&chat, before.clone());
+    fn load_chat(&mut self, chat: ChatId, before: Option<super::PageKey>, generation: u64) {
+        self.send_page(&chat, before.clone(), generation);
         if before.is_none()
             && let Ok(ids) = self.archive.starred_ids(&chat)
         {
@@ -12778,8 +12802,8 @@ impl Worker {
     }
 
     /// Sends a page of the archive, the newest one or the one before `before`.
-    fn send_page(&mut self, chat: &ChatId, before: Option<super::PageKey>) {
-        if self.withhold(WithheldPage::Page(chat.clone(), before.clone())) {
+    fn send_page(&mut self, chat: &ChatId, before: Option<super::PageKey>, generation: u64) {
+        if self.withhold(WithheldPage::Page(chat.clone(), before.clone(), generation)) {
             return;
         }
         match self.archive.messages(
@@ -12795,17 +12819,21 @@ impl Worker {
                 for message in &mut messages {
                     self.polish(message);
                 }
-                self.emit(Event::Messages {
+                self.emit(Event::HistoryPage {
                     chat: chat.clone(),
+                    generation,
                     messages,
                     older: before.is_some(),
                     complete,
                 });
             }
-            Err(error) => self.emit(Event::Error(
-                crate::i18n::gettext(self.locale, "Could not read the chat: {error}")
+            Err(error) => self.emit(Event::HistoryPageFailed {
+                chat: chat.clone(),
+                generation,
+                older: before.is_some(),
+                error: crate::i18n::gettext(self.locale, "Could not read the chat: {error}")
                     .replace("{error}", &error.to_string()),
-            )),
+            }),
         }
     }
 
@@ -12813,8 +12841,12 @@ impl Worker {
     /// resident window whose newest pages were evicted. Mirrors
     /// `send_page` in the other direction, including the privacy
     /// withhold while private content is withheld.
-    fn send_newer_page(&mut self, chat: &ChatId, after: Option<super::PageKey>) {
-        if self.withhold(WithheldPage::NewerPage(chat.clone(), after.clone())) {
+    fn send_newer_page(&mut self, chat: &ChatId, after: Option<super::PageKey>, generation: u64) {
+        if self.withhold(WithheldPage::NewerPage(
+            chat.clone(),
+            after.clone(),
+            generation,
+        )) {
             return;
         }
         match self.archive.messages_after(
@@ -12832,14 +12864,17 @@ impl Worker {
                 }
                 self.emit(Event::NewerMessages {
                     chat: chat.clone(),
+                    generation,
                     messages,
                     complete,
                 });
             }
-            Err(error) => self.emit(Event::Error(
-                crate::i18n::gettext(self.locale, "Could not read the chat: {error}")
+            Err(error) => self.emit(Event::NewerMessagesFailed {
+                chat: chat.clone(),
+                generation,
+                error: crate::i18n::gettext(self.locale, "Could not read the chat: {error}")
                     .replace("{error}", &error.to_string()),
-            )),
+            }),
         }
     }
 
@@ -12857,17 +12892,19 @@ impl Worker {
         true
     }
 
-    fn load_until(&mut self, chat: ChatId, id: String, before: super::PageKey) {
+    fn load_until(&mut self, chat: ChatId, id: String, before: super::PageKey, generation: u64) {
         if self.withhold(WithheldPage::Until(
             chat.clone(),
             id.clone(),
             before.clone(),
+            generation,
         )) {
             return;
         }
         let Ok(Some(target)) = self.archive.message(&chat, &id) else {
             self.emit(Event::HistoryUnavailable {
                 chat: chat.clone(),
+                generation,
                 error: crate::i18n::gettext(
                     self.locale,
                     "This message is not stored on this computer",
@@ -12884,8 +12921,9 @@ impl Worker {
                 for message in &mut messages {
                     self.polish(message);
                 }
-                self.emit(Event::Messages {
+                self.emit(Event::HistoryPage {
                     chat,
+                    generation,
                     messages,
                     older: true,
                     complete: false,
@@ -12896,6 +12934,7 @@ impl Worker {
             // request hears why.
             Err(error) => self.emit(Event::HistoryUnavailable {
                 chat,
+                generation,
                 error: crate::i18n::gettext(self.locale, "Could not read the chat: {error}")
                     .replace("{error}", &error.to_string()),
             }),
@@ -20368,22 +20407,22 @@ mod tests {
             worker.archive.insert_message(&row, None).unwrap();
         }
         unconfirmed(&mut worker);
-        worker.load_chat(GROUP.into(), None);
-        worker.load_chat(GROUP.into(), Some((300, "third".into())));
-        worker.load_until(GROUP.into(), "first".into(), (200, "second".into()));
+        worker.load_chat(GROUP.into(), None, 0);
+        worker.load_chat(GROUP.into(), Some((300, "third".into())), 0);
+        worker.load_until(GROUP.into(), "first".into(), (200, "second".into()), 0);
         // Asking twice keeps one read.
-        worker.load_chat(GROUP.into(), None);
+        worker.load_chat(GROUP.into(), None, 0);
         assert!(
             !events
                 .try_iter()
-                .any(|event| matches!(event, Event::Messages { .. })),
+                .any(|event| matches!(event, Event::Messages { .. } | Event::HistoryPage { .. })),
             "nothing private is sent while lock state is unknown"
         );
         worker.preferences_recovered(0, false, false);
         let pages: Vec<(Vec<String>, bool)> = events
             .try_iter()
             .filter_map(|event| match event {
-                Event::Messages {
+                Event::HistoryPage {
                     chat,
                     messages,
                     older,
@@ -20463,12 +20502,16 @@ mod tests {
             ("first", "Could not read the chat"),
             ("gone", "This message is not stored on this computer"),
         ] {
-            worker.load_until(GROUP.into(), id.into(), (300, "third".into()));
+            worker.load_until(GROUP.into(), id.into(), (300, "third".into()), 0);
             let answer: Vec<String> = events
                 .try_iter()
                 .filter_map(|event| match event {
-                    Event::Messages { chat, .. } if chat == GROUP => Some("page".to_owned()),
-                    Event::HistoryUnavailable { chat, error } if chat == GROUP => Some(error),
+                    Event::Messages { chat, .. } | Event::HistoryPage { chat, .. }
+                        if chat == GROUP =>
+                    {
+                        Some("page".to_owned())
+                    }
+                    Event::HistoryUnavailable { chat, error, .. } if chat == GROUP => Some(error),
                     Event::Error(error) => Some(format!("separate error: {error}")),
                     _ => None,
                 })
@@ -26082,7 +26125,7 @@ mod receipt_tests {
         );
         worker.store_message(own_message("plain", 101), None, None);
         assert!(changes(&events).is_empty(), "text without a link");
-        worker.send_page(&PEER.to_owned(), None);
+        worker.send_page(&PEER.to_owned(), None, 0);
         worker.emit_message(PEER, "photo");
         worker.store_plain_reaction(
             PEER,

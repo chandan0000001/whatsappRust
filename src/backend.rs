@@ -318,6 +318,7 @@ pub enum Command {
     LoadChat {
         chat: ChatId,
         before: Option<PageKey>,
+        generation: u64,
     },
     /// Loads archived chat messages after an optional boundary (the
     /// mirror of `LoadChat`), for refilling a resident window whose
@@ -325,6 +326,7 @@ pub enum Command {
     LoadNewer {
         chat: ChatId,
         after: Option<PageKey>,
+        generation: u64,
     },
     /// Asks for one chat's active pins, for the line under its header.
     LoadPins(ChatId),
@@ -383,6 +385,7 @@ pub enum Command {
         chat: ChatId,
         id: String,
         before: PageKey,
+        generation: u64,
     },
     /// Searches visible archived message text.
     SearchMessages {
@@ -1554,12 +1557,35 @@ pub enum Event {
         older: bool,
         complete: bool,
     },
+    /// Generation-tagged response to [`Command::LoadChat`] or [`Command::LoadUntil`].
+    HistoryPage {
+        chat: ChatId,
+        generation: u64,
+        messages: Vec<Message>,
+        older: bool,
+        complete: bool,
+    },
+    /// Archive read failure for a generation-tagged history page request.
+    HistoryPageFailed {
+        chat: ChatId,
+        generation: u64,
+        older: bool,
+        error: String,
+    },
     /// Chat messages after a boundary, ascending. `complete` means the
     /// archive has no newer rows beyond this page.
     NewerMessages {
         chat: ChatId,
+        generation: u64,
         messages: Vec<Message>,
         complete: bool,
+    },
+    /// Archive read failure for [`Command::LoadNewer`]; releases `loading_newer`
+    /// without clearing the gap cursor so scrolling can retry.
+    NewerMessagesFailed {
+        chat: ChatId,
+        generation: u64,
+        error: String,
     },
     /// History toward a message (`Command::LoadUntil`) that could not be
     /// read, and why. It ends the chat's wait for older history as an empty
@@ -1567,6 +1593,7 @@ pub enum Event {
     /// waiting on it says this error alone, never "not found" before it.
     HistoryUnavailable {
         chat: ChatId,
+        generation: u64,
         error: String,
     },
     MessageUpdated(Box<Message>),

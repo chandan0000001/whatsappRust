@@ -98,6 +98,11 @@ pub struct Account {
     /// UI-only optimistic sends (stickers and GIFs) awaiting archive reconciliation.
     pub(crate) provisional_sends: HashMap<String, crate::model::ProvisionalSend>,
     pub(crate) next_pending_id: u64,
+    /// Per-chat window generation bumped on eviction, clear, and reload so
+    /// delayed history replies cannot recreate an evicted window or corrupt paging state.
+    pub(crate) conversation_generations: HashMap<ChatId, u64>,
+    pub(crate) base_conversation_generation: u64,
+    pub(crate) next_conversation_generation: u64,
     pub stickers: Vec<PathBuf>,
     pub stickers_received: Vec<PathBuf>,
     pub stickers_saved: Vec<PathBuf>,
@@ -334,6 +339,9 @@ impl Account {
             uploads: Vec::new(),
             provisional_sends: HashMap::new(),
             next_pending_id: 0,
+            conversation_generations: HashMap::new(),
+            base_conversation_generation: 0,
+            next_conversation_generation: 1,
             stickers: Vec::new(),
             stickers_received: Vec::new(),
             stickers_saved: Vec::new(),
@@ -408,6 +416,28 @@ impl Account {
         self.conversation_recency.push(id.clone());
     }
 
+    pub(crate) fn conversation_generation(&self, chat: &str) -> u64 {
+        self.conversation_generations
+            .get(chat)
+            .copied()
+            .unwrap_or(self.base_conversation_generation)
+    }
+
+    pub(crate) fn bump_conversation_generation(&mut self, chat: &str) -> u64 {
+        let next = self.next_conversation_generation.max(1);
+        self.next_conversation_generation =
+            self.next_conversation_generation.wrapping_add(1).max(1);
+        self.conversation_generations.insert(chat.to_owned(), next);
+        next
+    }
+
+    pub(crate) fn reset_conversation_generations(&mut self) {
+        self.conversation_generations.clear();
+        self.base_conversation_generation = self.next_conversation_generation.max(1);
+        self.next_conversation_generation =
+            self.base_conversation_generation.wrapping_add(1).max(1);
+    }
+
     /// Drops least-recently-used conversations (never `keep`, the open
     /// chat) until at most [`MAX_RETAINED_CONVERSATIONS`] remain.
     /// Returns how many were dropped. Their messages and row heights
@@ -438,6 +468,7 @@ impl Account {
             let Some(victim) = victim else { break };
             self.conversations.remove(&victim);
             self.conversation_recency.retain(|recent| recent != &victim);
+            self.bump_conversation_generation(&victim);
             evicted += 1;
         }
         evicted
