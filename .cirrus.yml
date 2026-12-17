@@ -1,0 +1,27 @@
+# macOS build and app-bundle validation on Cirrus CI (free for
+# open-source projects). Prepared in Phase 26D after GitHub Actions
+# was blocked by an account billing lock and Azure required a credit
+# card. This proves the macOS executable builds and that
+# packaging/macos/bundle.sh produces a valid whatsappRust.app with an
+# ad-hoc signature. No signing or notarization credentials are used.
+task:
+  name: macOS build and bundle
+  osx_instance:
+    image: ghcr.io/cirruslabs/macos-sonoma-base:latest
+
+  install_script:
+    - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+    - export PATH="$HOME/.cargo/bin:$PATH" && rustup toolchain install && rustup default 1.98.0 && rustup component add rustfmt clippy && rustc --version
+
+  build_script:
+    - export PATH="$HOME/.cargo/bin:$PATH" && cargo fmt --all --check
+    - export PATH="$HOME/.cargo/bin:$PATH" && cargo build --release --locked
+    - export PATH="$HOME/.cargo/bin:$PATH" && ./target/release/whatsappRust --version
+    - version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1) && bash packaging/macos/bundle.sh target/release/whatsappRust dist/whatsappRust.app "$version"
+
+  test_script:
+    - test -x dist/whatsappRust.app/Contents/MacOS/whatsappRust
+    - test -f dist/whatsappRust.app/Contents/Resources/whatsappRust.icns
+    - lipo dist/whatsappRust.app/Contents/MacOS/whatsappRust -info
+    - python3 -c "import plistlib; d=plistlib.load(open('dist/whatsappRust.app/Contents/Info.plist','rb')); assert d['CFBundleExecutable'] == 'whatsappRust', d['CFBundleExecutable']; assert d['CFBundleIdentifier'] == 'io.github.chandan0000001.whatsappRust'; assert d['NSMicrophoneUsageDescription']; print('Info.plist OK:', d['CFBundleShortVersionString'])"
+    - ls -R dist/whatsappRust.app

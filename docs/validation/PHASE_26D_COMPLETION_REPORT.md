@@ -149,3 +149,14 @@ The `release.yml` workflow (tags only, signing and publishing) was deliberately 
 
 Resolve the GitHub account billing lock for `chandan0000001` (GitHub Settings, Billing and plans: outstanding balance or payment method). This cannot be done from the repository or by an agent. Immediately after clearing it, rerun the four runs above or dispatch `ci.yml` as shown, then update this section with job results, runner images and artifact names.
 
+## 10. Addendum: Azure dropped, AppVeyor and Cirrus CI prepared (2026-12-17)
+
+The maintainer attempted the Azure free-account signup and stopped at its payment-information step: Microsoft requires a Visa or Mastercard to create the account. The maintainer has no credit card, so Azure Pipelines is dropped as an option. No card details were entered anywhere, and no prepaid or borrowed card should be used for this.
+
+Next providers prepared in the repository instead, both free for open-source projects and both signing up with GitHub only (no card expected; if either ever asks for a card, stop and report it):
+
+- `appveyor.yml` (Windows): Visual Studio 2022 image, installs the pinned Rust 1.98.0 toolchain from `rust-toolchain.toml`, runs `cargo fmt --check` and `cargo build --release --locked`, then builds the MSI directly with WiX 5 (`wix build packaging/windows/whatsappRust.wxs ...`) and uploads the exe and MSI as build artifacts. AppVeyor's published limit is a 60-minute quota per job on all plans with 1 concurrent job on the free plan, so the full cargo test suite is intentionally not in the first configuration; it can be added once caching makes it fit. Full clippy and tests remain with the GitHub workflows once that billing lock clears.
+- `.cirrus.yml` (macOS): Cirrus CI macOS instance, same Rust toolchain, `cargo fmt --check`, release build, then `packaging/macos/bundle.sh` and structural checks on the produced `whatsappRust.app` (executable, icon, `lipo -info`, and `Info.plist` bundle id, executable name and microphone description via `plistlib`). Ad-hoc signature only, as `bundle.sh` already does without a Developer ID; no notarization credentials exist or are invented.
+
+Both files parse as YAML. Neither has run anywhere yet: they need the maintainer to sign in at `appveyor.com` and `cirrus-ci.com` with GitHub and enable this repository, after which the first runs will confirm or correct details such as exact image availability. Until those runs pass, Windows and macOS build and packaging remain **unverified**, and runtime on those platforms remains unverified regardless of compilation.
+
