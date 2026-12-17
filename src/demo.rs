@@ -5162,7 +5162,7 @@ pub fn call_sample(app: &mut App, incoming: bool, video: bool) {
         speaker_muted: false,
         remote_video: video && !incoming,
         remote_screen_sharing: false,
-        video_requested: false,
+        video_offer: None,
         video_upgrade: None,
         outcome: None,
         peer_audio: None,

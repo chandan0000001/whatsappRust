@@ -8316,8 +8316,14 @@ impl Worker {
             Command::SetCallMuted(muted) => self.set_call_muted(muted).await,
             Command::SetCallSpeakerMuted(muted) => self.set_call_speaker_muted(muted),
             Command::SetCallCamera(on) => self.set_call_camera(on).await,
-            Command::AcceptVideoUpgrade => self.accept_video_upgrade().await,
-            Command::DeclineVideoUpgrade => self.decline_video_upgrade(),
+            Command::AcceptVideoUpgrade {
+                call_generation,
+                offer_id,
+            } => self.accept_video_upgrade(call_generation, offer_id).await,
+            Command::DeclineVideoUpgrade {
+                call_generation,
+                offer_id,
+            } => self.decline_video_upgrade(call_generation, offer_id),
             Command::CancelVideoUpgrade => self.cancel_video_upgrade().await,
             Command::DowngradeToVoice => self.downgrade_to_voice().await,
             Command::SetCallScreenShare(on) => self.set_call_screen_share(on).await,

@@ -3094,9 +3094,17 @@ pub enum Action {
     /// Turns the current call's camera on or off.
     SetCallCamera(bool),
     /// Accepts an incoming peer video-upgrade request with user consent.
-    AcceptVideoUpgrade,
+    AcceptVideoUpgrade {
+        account: Option<AccountId>,
+        call_generation: u64,
+        offer_id: u64,
+    },
     /// Declines an incoming peer video-upgrade request locally while keeping the voice call active.
-    DeclineVideoUpgrade,
+    DeclineVideoUpgrade {
+        account: Option<AccountId>,
+        call_generation: u64,
+        offer_id: u64,
+    },
     /// Cancels our own outgoing pending video-upgrade request while keeping the voice call active.
     CancelVideoUpgrade,
     /// Downgrades a 1:1 video call back to voice (separate from pausing local camera).

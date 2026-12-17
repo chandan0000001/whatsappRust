@@ -9757,8 +9757,8 @@ impl App {
             | Action::SetCallMuted(_)
             | Action::SetCallSpeakerMuted(_)
             | Action::SetCallCamera(_)
-            | Action::AcceptVideoUpgrade
-            | Action::DeclineVideoUpgrade
+            | Action::AcceptVideoUpgrade { .. }
+            | Action::DeclineVideoUpgrade { .. }
             | Action::CancelVideoUpgrade
             | Action::DowngradeToVoice
             | Action::SetCallScreenShare(_)

@@ -290,7 +290,7 @@ fn live(
                 theme::medium(15.0),
                 status_color(call, palette),
             );
-            if call.video_requested {
+            if let Some(offer_id) = call.video_offer {
                 ui.add_space(6.0);
                 theme::text(
                     ui,
@@ -303,12 +303,20 @@ fn live(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if theme::pill_button(ui, palette, &gettext(locale, "Accept"), true).clicked() {
-                        app.actions.push(Action::AcceptVideoUpgrade);
+                        app.actions.push(Action::AcceptVideoUpgrade {
+                            account: app.call_account.clone(),
+                            call_generation: call.generation,
+                            offer_id,
+                        });
                     }
                     if theme::soft_button(ui, palette, None, &gettext(locale, "Decline"), false)
                         .clicked()
                     {
-                        app.actions.push(Action::DeclineVideoUpgrade);
+                        app.actions.push(Action::DeclineVideoUpgrade {
+                            account: app.call_account.clone(),
+                            call_generation: call.generation,
+                            offer_id,
+                        });
                     }
                 });
             } else if let Some(upgrade) = call.video_upgrade {
@@ -1699,7 +1707,7 @@ mod tests {
             speaker_muted: false,
             remote_video: false,
             remote_screen_sharing: false,
-            video_requested: false,
+            video_offer: None,
             video_upgrade: None,
             outcome: None,
             peer_audio: None,
@@ -1756,7 +1764,7 @@ mod tests {
             speaker_muted: false,
             remote_video: false,
             remote_screen_sharing: false,
-            video_requested: false,
+            video_offer: None,
             video_upgrade: None,
             outcome: None,
             peer_audio: None,
@@ -1768,7 +1776,7 @@ mod tests {
         };
 
         let mut incoming_req = base();
-        incoming_req.video_requested = true;
+        incoming_req.video_offer = Some(1);
         app.call = Some(incoming_req.clone());
         let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
         let mut out = ctx.run_ui(

@@ -199,8 +199,8 @@ pub struct CallUpdate {
     pub remote_video: bool,
     /// Whether a 1:1 peer announced active screen sharing on their video plane.
     pub remote_screen_sharing: bool,
-    /// Whether the peer asked to turn a voice call into a video call and waits for an answer.
-    pub video_requested: bool,
+    /// The peer's active incoming video-upgrade offer identity when awaiting user Accept/Decline.
+    pub video_offer: Option<u64>,
     /// Current state/outcome of an outgoing voice-to-video upgrade request.
     pub video_upgrade: Option<crate::model::VideoUpgradeState>,
     /// How the call ended, once it has. Worded by the call screen, stored by the call history.
@@ -273,7 +273,7 @@ impl CallUpdate {
             speaker_muted: false,
             remote_video: false,
             remote_screen_sharing: false,
-            video_requested: false,
+            video_offer: None,
             video_upgrade: None,
             outcome: None,
             peer_audio: None,
@@ -2273,8 +2273,12 @@ pub struct Call {
     camera_before_screen: Option<bool>,
     /// Monotonic identifier handed to `CallHandle::start_screen_share`.
     next_screen_share_id: u32,
-    /// The peer's request to turn this voice call into a video call, awaiting user Accept/Decline.
+    /// Peer request to turn this voice call into a video call, awaiting user Accept/Decline.
     peer_video_request: Option<whatsapp_rust::voip::VideoUpgradeToken>,
+    /// Monotonic local identity bound to `peer_video_request` so delayed UI actions cannot approve a replacement offer.
+    peer_video_offer_id: Option<u64>,
+    /// Next offer identity to assign when a new distinct peer video offer arrives.
+    next_video_offer_id: u64,
     /// Token we explicitly declined so duplicate stanzas for the same offer stay dismissed.
     declined_video_request: Option<whatsapp_rust::voip::VideoUpgradeToken>,
     /// Outgoing voice-to-video upgrade request timestamp while awaiting peer response.
@@ -2283,6 +2287,8 @@ pub struct Call {
     video_upgrade_notice: Option<(crate::model::VideoUpgradeState, Instant)>,
     /// Explicit local intent to return to voice mode once peer video also stops.
     voice_downgraded: bool,
+    /// Whether this call ever entered active video mode (for accurate call history logging after downgrade).
+    carried_video: bool,
     /// When the call was placed or began to ring, Unix seconds: the time its
     /// entry in the chat carries.
     began: i64,
@@ -2629,10 +2635,13 @@ impl Call {
                 camera_before_screen: None,
                 next_screen_share_id: 1,
                 peer_video_request: None,
+                peer_video_offer_id: None,
+                next_video_offer_id: 0,
                 declined_video_request: None,
                 outgoing_video_upgrade: None,
                 video_upgrade_notice: None,
                 voice_downgraded: false,
+                carried_video: video,
                 began: crate::util::now(),
                 rang: std::time::Instant::now(),
                 video_pipe,
@@ -2688,10 +2697,13 @@ impl Call {
             camera_before_screen: None,
             next_screen_share_id: 1,
             peer_video_request: None,
+            peer_video_offer_id: None,
+            next_video_offer_id: 0,
             declined_video_request: None,
             outgoing_video_upgrade: None,
             video_upgrade_notice: None,
             voice_downgraded: false,
+            carried_video: video,
             began: crate::util::now(),
             rang: std::time::Instant::now(),
             group,
@@ -2787,10 +2799,13 @@ impl Call {
                 camera_before_screen: None,
                 next_screen_share_id: 1,
                 peer_video_request: None,
+                peer_video_offer_id: None,
+                next_video_offer_id: 0,
                 declined_video_request: None,
                 outgoing_video_upgrade: None,
                 video_upgrade_notice: None,
                 voice_downgraded: false,
+                carried_video: video,
                 began: crate::util::now(),
                 rang: std::time::Instant::now(),
                 video_pipe,
@@ -2918,10 +2933,13 @@ impl Call {
                 camera_before_screen: None,
                 next_screen_share_id: 1,
                 peer_video_request: None,
+                peer_video_offer_id: None,
+                next_video_offer_id: 0,
                 declined_video_request: None,
                 outgoing_video_upgrade: None,
                 video_upgrade_notice: None,
                 voice_downgraded: false,
+                carried_video: video,
                 began: crate::util::now(),
                 rang: std::time::Instant::now(),
                 video_pipe,
@@ -3054,10 +3072,13 @@ impl Call {
             camera_before_screen: None,
             next_screen_share_id: 1,
             peer_video_request: None,
+            peer_video_offer_id: None,
+            next_video_offer_id: 0,
             declined_video_request: None,
             outgoing_video_upgrade: None,
             video_upgrade_notice: None,
             voice_downgraded: false,
+            carried_video: false,
             began: crate::util::now(),
             rang: std::time::Instant::now(),
             group: None,
@@ -3139,7 +3160,7 @@ impl Call {
             speaker_muted: self.speaker.as_ref().is_some_and(AudioOutput::is_muted),
             remote_video: self.remote_video,
             remote_screen_sharing: self.remote_screen_sharing,
-            video_requested: self.peer_video_request.is_some(),
+            video_offer: self.peer_video_offer_id,
             video_upgrade: self.current_video_upgrade_state(),
             outcome: self.outcome,
             peer_audio: self.peer_audio,
@@ -3164,7 +3185,19 @@ impl Call {
 
     /// Whether the call carried video at any point.
     pub fn carried_video(&self) -> bool {
-        self.video
+        self.carried_video || self.video
+    }
+
+    /// Whether `(call_generation, offer_id)` matches the currently pending incoming video offer.
+    pub fn matches_video_upgrade_offer(&self, call_generation: u64, offer_id: u64) -> bool {
+        self.generation == call_generation
+            && self.peer_video_request.is_some()
+            && self.peer_video_offer_id == Some(offer_id)
+    }
+
+    fn clear_peer_video_request(&mut self) {
+        self.peer_video_request = None;
+        self.peer_video_offer_id = None;
     }
 
     /// Everyone the call service reported as on a group call, over every roster it sent, each
@@ -3731,19 +3764,25 @@ impl Call {
                                 self.outgoing_video_upgrade = None;
                                 self.video_upgrade_notice = None;
                                 self.voice_downgraded = false;
+                                if self.peer_video_request != Some(*token) {
+                                    self.next_video_offer_id =
+                                        self.next_video_offer_id.wrapping_add(1).max(1);
+                                    self.peer_video_offer_id = Some(self.next_video_offer_id);
+                                    self.peer_video_request = Some(*token);
+                                }
                                 log::info!(
                                     "[CALL] the peer asked for video call_id={}",
                                     self.call_id
                                 );
-                                self.peer_video_request = Some(*token);
                                 return Some(self.update());
                             }
                         } else if self.outgoing_video_upgrade.take().is_some() {
                             // Simultaneous upgrade glare promoted both directions natively.
                             self.video = true;
+                            self.carried_video = true;
                             self.voice_downgraded = false;
                             self.video_upgrade_notice = None;
-                            self.peer_video_request = None;
+                            self.clear_peer_video_request();
                             self.declined_video_request = None;
                             log::info!(
                                 "[CALL] simultaneous video upgrade accepted call_id={}",
@@ -3754,11 +3793,12 @@ impl Call {
                         None
                     }
                     VideoState::UpgradeAccept | VideoState::Enabled => {
-                        self.peer_video_request = None;
+                        self.clear_peer_video_request();
                         self.declined_video_request = None;
                         let accepted = self.outgoing_video_upgrade.take().is_some();
                         if accepted {
                             self.video = true;
+                            self.carried_video = true;
                             self.voice_downgraded = false;
                             self.video_upgrade_notice = None;
                             log::info!("[CALL] video upgrade accepted call_id={}", self.call_id);
@@ -3773,7 +3813,8 @@ impl Call {
                     | VideoState::Disabled
                     | VideoState::Error => {
                         let had_outgoing = self.outgoing_video_upgrade.take().is_some();
-                        let had_incoming = self.peer_video_request.take().is_some();
+                        let had_incoming = self.peer_video_request.is_some();
+                        self.clear_peer_video_request();
                         if matches!(
                             *state,
                             VideoState::UpgradeCancel | VideoState::UpgradeCancelByTimeout
@@ -3809,7 +3850,8 @@ impl Call {
                         None
                     }
                     VideoState::Stopped | VideoState::Paused | VideoState::UnknownPeer => {
-                        let withdrawn = self.peer_video_request.take().is_some();
+                        let withdrawn = self.peer_video_request.is_some();
+                        self.clear_peer_video_request();
                         let stopped = self.remote_video_stopped();
                         if self.voice_downgraded && !self.camera_wanted && !self.remote_video {
                             self.abandon_video();
@@ -4299,6 +4341,7 @@ impl Call {
                 return Err(anyhow!("the camera could not be enabled: {error}"));
             }
             self.camera_wanted = true;
+            self.voice_downgraded = false;
         } else {
             // The local capture is what must not outlive the press, so it is stopped whatever the
             // engine says. A failure to tell the peer is still surfaced, but it cannot be allowed
@@ -4345,8 +4388,10 @@ impl Call {
         if self.is_group() && !self.video {
             return Err(anyhow!("voice group calls cannot switch to video"));
         }
-        if self.peer_video_request.is_some() {
-            return self.accept_video_upgrade(camera).await;
+        if let Some(offer_id) = self.peer_video_offer_id {
+            return self
+                .accept_video_upgrade(camera, Some((self.generation, offer_id)))
+                .await;
         }
         if self.outgoing_video_upgrade.is_some() {
             return Ok(None);
@@ -4376,6 +4421,8 @@ impl Call {
             }
             if peer_already_video {
                 self.video = true;
+                self.carried_video = true;
+                self.voice_downgraded = false;
                 self.outgoing_video_upgrade = None;
                 log::info!(
                     "[CALL] resumed video alongside active peer call_id={}",
@@ -4394,25 +4441,35 @@ impl Call {
         Ok(None)
     }
 
-    /// Accepts the peer's pending voice-to-video upgrade request after explicit user consent.
+    /// Accepts the peer's pending voice-to-video upgrade request after explicit user consent
+    /// bound to `(call_generation, offer_id)`.
     pub async fn accept_video_upgrade(
         &mut self,
         camera: Option<String>,
+        expected: Option<(u64, u64)>,
     ) -> Result<Option<async_channel::Receiver<VideoTick>>> {
         let Some(handle) = self.handle.clone() else {
             return Err(anyhow!("the call is not up"));
         };
-        let Some(token) = self.peer_video_request.take() else {
+        if let Some((call_generation, offer_id)) = expected
+            && !self.matches_video_upgrade_offer(call_generation, offer_id)
+        {
+            return Ok(None);
+        }
+        let Some(token) = self.peer_video_request else {
             return Ok(None);
         };
         self.video_upgrade_notice = None;
         self.voice_downgraded = false;
-        self.declined_video_request = None;
         if let Some(mut existing) = self.video_pipe.take() {
             existing.shutdown();
         }
+        // Keep `peer_video_request` and `peer_video_offer_id` intact until local camera setup
+        // succeeds so a recoverable camera-open failure leaves the unanswered offer promptable.
         let (pipe, frames) = VideoPipeline::start(camera.clone(), &self.call_id).await?;
         let pipe = self.ensure_upgrade_camera(pipe)?;
+        self.clear_peer_video_request();
+        self.declined_video_request = None;
         let (source, sink) = (pipe.source(), pipe.sink());
         self.media_stream_changed();
         self.camera_wanted = true;
@@ -4423,6 +4480,7 @@ impl Call {
             self.abandon_video();
             return Err(anyhow!("could not accept video upgrade: {error}"));
         }
+        self.carried_video = true;
         self.outgoing_video_upgrade = None;
         log::info!(
             "[CALL] incoming video upgrade accepted call_id={}",
@@ -4451,8 +4509,16 @@ impl Call {
     /// Declines/dismisses the peer's pending voice-to-video upgrade locally without activating
     /// the camera. Note: pinned `whatsapp-rust` (`8d17998`) lacks a `CallHandle::reject_video`
     /// stanza builder, so the prompt closes locally and the peer's upgrade timer expires cleanly.
-    pub fn decline_video_upgrade(&mut self) -> Option<CallUpdate> {
+    pub fn decline_video_upgrade(
+        &mut self,
+        call_generation: u64,
+        offer_id: u64,
+    ) -> Option<CallUpdate> {
+        if !self.matches_video_upgrade_offer(call_generation, offer_id) {
+            return None;
+        }
         let token = self.peer_video_request.take()?;
+        self.peer_video_offer_id = None;
         self.declined_video_request = Some(token);
         self.video_upgrade_notice = None;
         log::info!(
@@ -4499,7 +4565,7 @@ impl Call {
         self.camera_wanted = false;
         self.voice_downgraded = true;
         self.outgoing_video_upgrade = None;
-        self.peer_video_request = None;
+        self.clear_peer_video_request();
         if !self.remote_video {
             self.abandon_video();
         } else {
@@ -4522,24 +4588,35 @@ impl Call {
     pub fn poll_video_upgrade(&mut self) -> bool {
         let mut changed = false;
         if let Some(started) = self.outgoing_video_upgrade {
-            let timed_out = self
-                .handle
-                .as_ref()
-                .and_then(|h| h.video_states())
-                .is_some_and(|(self_state, _)| {
-                    !self_state.is_upgrade_request() && self_state.is_inactive_for_call_mode()
-                })
-                || started.elapsed() >= Duration::from_secs(6);
-            if timed_out {
+            let engine_states = self.handle.as_ref().and_then(|h| h.video_states());
+            if engine_states.is_some_and(|(self_state, _)| {
+                !self_state.is_upgrade_request() && !self_state.is_inactive_for_call_mode()
+            }) {
                 self.outgoing_video_upgrade = None;
-                self.abandon_video();
-                self.video_upgrade_notice =
-                    Some((crate::model::VideoUpgradeState::TimedOut, Instant::now()));
+                self.video = true;
+                self.carried_video = true;
+                self.voice_downgraded = false;
+                self.video_upgrade_notice = None;
                 log::info!(
-                    "[CALL] outgoing video upgrade timed out call_id={}",
+                    "[CALL] outgoing video upgrade already enabled in engine call_id={}",
                     self.call_id
                 );
                 changed = true;
+            } else {
+                let timed_out = engine_states.is_some_and(|(self_state, _)| {
+                    !self_state.is_upgrade_request() && self_state.is_inactive_for_call_mode()
+                }) || started.elapsed() >= Duration::from_secs(6);
+                if timed_out {
+                    self.outgoing_video_upgrade = None;
+                    self.abandon_video();
+                    self.video_upgrade_notice =
+                        Some((crate::model::VideoUpgradeState::TimedOut, Instant::now()));
+                    log::info!(
+                        "[CALL] outgoing video upgrade timed out call_id={}",
+                        self.call_id
+                    );
+                    changed = true;
+                }
             }
         }
         if let Some((_, noted_at)) = self.video_upgrade_notice
@@ -5427,7 +5504,7 @@ mod tests {
             speaker_muted: false,
             remote_video: false,
             remote_screen_sharing: false,
-            video_requested: false,
+            video_offer: None,
             video_upgrade: None,
             outcome: None,
             peer_audio: None,
@@ -5549,7 +5626,7 @@ mod tests {
                 upgrade_token: Some(token),
             })
             .expect("the request reaches the screen");
-        assert!(asked.video_requested);
+        assert!(asked.video_offer.is_some());
         assert!(!asked.video, "asking is not yet a video call");
         let withdrawn = call
             .media(&CallEvent::PeerVideoStateChanged {
@@ -5560,7 +5637,7 @@ mod tests {
                 upgrade_token: None,
             })
             .expect("the withdrawal reaches the screen");
-        assert!(!withdrawn.video_requested);
+        assert_eq!(withdrawn.video_offer, None);
     }
 
     #[test]
@@ -6158,10 +6235,13 @@ mod tests {
             camera_before_screen: None,
             next_screen_share_id: 1,
             peer_video_request: None,
+            peer_video_offer_id: None,
+            next_video_offer_id: 0,
             declined_video_request: None,
             outgoing_video_upgrade: None,
             video_upgrade_notice: None,
             voice_downgraded: false,
+            carried_video: false,
             began: crate::util::now(),
             rang: std::time::Instant::now(),
             group: None,
@@ -7666,13 +7746,25 @@ mod screen_share_tests {
             upgrade_token: Some(token),
         };
         let up = call.media(&req).expect("incoming prompt");
-        assert!(up.video_requested);
+        let first_offer = up.video_offer.expect("incoming prompt has offer id");
         assert!(!up.camera_on, "incoming request must not turn camera on");
-        let dismissed = call.decline_video_upgrade().expect("declined");
-        assert!(!dismissed.video_requested);
+        // Stale call generation or wrong offer id cannot dismiss/approve this request.
+        assert!(
+            call.decline_video_upgrade(call.generation + 1, first_offer)
+                .is_none()
+        );
+        assert!(
+            call.decline_video_upgrade(call.generation, first_offer + 1)
+                .is_none()
+        );
+        assert!(call.matches_video_upgrade_offer(call.generation, first_offer));
+        let dismissed = call
+            .decline_video_upgrade(call.generation, first_offer)
+            .expect("declined");
+        assert_eq!(dismissed.video_offer, None);
         // Duplicate same-token stanza remains dismissed.
         assert!(call.media(&req).is_none());
-        // After peer cancel, a new token surfaces cleanly again.
+        // After peer cancel, a new token surfaces cleanly again with a distinct offer id.
         let cancel = CallEvent::PeerVideoStateChanged {
             source: "peer@s.whatsapp.net".parse().unwrap(),
             call_creator: "me@s.whatsapp.net".parse().unwrap(),
@@ -7689,13 +7781,18 @@ mod screen_share_tests {
             orientation: None,
             upgrade_token: Some(token2),
         };
-        assert!(
-            call.media(&req2)
-                .expect("new request surfaces")
-                .video_requested
-        );
+        let second_offer = call
+            .media(&req2)
+            .expect("new request surfaces")
+            .video_offer
+            .expect("second offer id");
+        assert_ne!(first_offer, second_offer);
+        // Approval bound to the first offer or an old call generation is rejected for request B.
+        assert!(!call.matches_video_upgrade_offer(call.generation, first_offer));
+        assert!(!call.matches_video_upgrade_offer(call.generation + 1, second_offer));
 
-        // 6. Camera initialization failure keeps the call on voice with CameraFailed notice.
+        // 6. Camera initialization failure keeps the call on voice with CameraFailed notice,
+        // and keeps any unanswered peer offer intact so the user isn't locked out.
         call.abandon_video();
         let mut no_cam = super::tests::pipeline_with_a_running_camera();
         no_cam.camera = None;
@@ -7709,9 +7806,12 @@ mod screen_share_tests {
             call.update().video_upgrade,
             Some(crate::model::VideoUpgradeState::CameraFailed)
         );
+        assert_eq!(call.update().video_offer, Some(second_offer));
 
-        // 7. Voice downgrade completes cleanly once both directions stop video, keeping call active.
+        // 7. Voice downgrade completes cleanly once both directions stop video, keeping call active
+        // and recording that the call carried video for history.
         call.video = true;
+        call.carried_video = true;
         call.video_pipe = Some(super::tests::pipeline_with_a_running_camera());
         call.camera_wanted = false;
         call.voice_downgraded = true;
@@ -7727,5 +7827,46 @@ mod screen_share_tests {
         assert!(!downgraded.video);
         assert!(!downgraded.camera_on);
         assert_eq!(downgraded.phase, CallPhase::Active);
+        assert!(
+            call.carried_video(),
+            "call carried video must stay true after downgrade"
+        );
+    }
+
+    #[test]
+    fn accept_video_upgrade_rejects_stale_offer_and_generation_without_mutating_state() {
+        use whatsapp_rust::voip::{VideoState, VideoUpgradeToken};
+        let mut call = super::tests::dialing();
+        call.phase = CallPhase::Active;
+        let token1 = VideoUpgradeToken::from_parts(call.generation, 11);
+        let req1 = CallEvent::PeerVideoStateChanged {
+            source: "peer@s.whatsapp.net".parse().unwrap(),
+            call_creator: "me@s.whatsapp.net".parse().unwrap(),
+            state: VideoState::UpgradeRequestV2,
+            orientation: None,
+            upgrade_token: Some(token1),
+        };
+        let offer1 = call.media(&req1).unwrap().video_offer.unwrap();
+
+        // Replacement request B replaces request A and bumps offer_id.
+        let token2 = VideoUpgradeToken::from_parts(call.generation, 12);
+        let req2 = CallEvent::PeerVideoStateChanged {
+            source: "peer@s.whatsapp.net".parse().unwrap(),
+            call_creator: "me@s.whatsapp.net".parse().unwrap(),
+            state: VideoState::UpgradeRequestV2,
+            orientation: None,
+            upgrade_token: Some(token2),
+        };
+        let offer2 = call.media(&req2).unwrap().video_offer.unwrap();
+        assert_ne!(offer1, offer2);
+        assert!(!call.matches_video_upgrade_offer(call.generation, offer1));
+        assert!(call.matches_video_upgrade_offer(call.generation, offer2));
+        assert!(!call.matches_video_upgrade_offer(call.generation + 1, offer2));
+        // Pending offer2 remains untouched by failed stale validation.
+        assert!(
+            call.decline_video_upgrade(call.generation, offer1)
+                .is_none()
+        );
+        assert_eq!(call.update().video_offer, Some(offer2));
     }
 }

@@ -592,10 +592,16 @@ pub enum Command {
     SetCallSpeakerMuted(bool),
     /// Turns the current call's camera on or off.
     SetCallCamera(bool),
-    /// Accepts the peer's incoming video upgrade request.
-    AcceptVideoUpgrade,
+    /// Accepts the peer's incoming video upgrade request for an exact call and offer identity.
+    AcceptVideoUpgrade {
+        call_generation: u64,
+        offer_id: u64,
+    },
     /// Dismisses/declines the peer's incoming video upgrade request locally.
-    DeclineVideoUpgrade,
+    DeclineVideoUpgrade {
+        call_generation: u64,
+        offer_id: u64,
+    },
     /// Cancels an outgoing pending video upgrade request.
     CancelVideoUpgrade,
     /// Downgrades a 1:1 video call back to voice.
