@@ -9,6 +9,47 @@ use directories::ProjectDirs;
 
 use crate::model::AccountId;
 
+/// Whether this launch runs under an isolated profile (such as
+/// `scripts/run-test-profile.sh`) rather than the user's normal desktop
+/// session, so profile-unscoped fallbacks like the fixed legacy TCP port stay
+/// disabled.
+pub fn is_isolated_profile() -> bool {
+    is_isolated_profile_from(|key| std::env::var_os(key))
+}
+
+fn is_isolated_profile_from<F>(env: F) -> bool
+where
+    F: Fn(&str) -> Option<std::ffi::OsString>,
+{
+    let nonempty = |key: &str| env(key).is_some_and(|v| !v.is_empty());
+    if nonempty("WHATSAPPRUST_HOST_XDG_ACTIVE") || nonempty("WHATSAPPRUST_TEST_PROFILE") {
+        return true;
+    }
+    if let (Some(host_rt), Some(rt)) = (
+        env("WHATSAPPRUST_HOST_XDG_RUNTIME_DIR").filter(|v| !v.is_empty()),
+        env("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()),
+    ) && host_rt != rt
+    {
+        return true;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Some(home) = env("HOME").filter(|v| !v.is_empty()).map(PathBuf::from) {
+        for (var, suffix) in [
+            ("XDG_CONFIG_HOME", ".config"),
+            ("XDG_DATA_HOME", ".local/share"),
+            ("XDG_STATE_HOME", ".local/state"),
+            ("XDG_CACHE_HOME", ".cache"),
+        ] {
+            if let Some(val) = env(var).filter(|v| !v.is_empty()).map(PathBuf::from)
+                && val != home.join(suffix)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[derive(Clone, Debug)]
 pub struct AppDirs {
     pub config: PathBuf,
@@ -746,5 +787,30 @@ mod tests {
         );
         assert!(!account.session_db().exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn isolated_profile_detection_catches_test_env_and_xdg_overrides() {
+        use std::ffi::OsString;
+        let default_env = |key: &str| -> Option<OsString> {
+            match key {
+                "HOME" => Some("/home/tester".into()),
+                "XDG_RUNTIME_DIR" => Some("/run/user/1000".into()),
+                _ => None,
+            }
+        };
+        assert!(!is_isolated_profile_from(default_env));
+        assert!(is_isolated_profile_from(|key| match key {
+            "WHATSAPPRUST_HOST_XDG_ACTIVE" => Some("1".into()),
+            _ => default_env(key),
+        }));
+        assert!(is_isolated_profile_from(|key| match key {
+            "XDG_STATE_HOME" => Some("/tmp/profile/state".into()),
+            _ => default_env(key),
+        }));
+        assert!(!is_isolated_profile_from(|key| match key {
+            "XDG_STATE_HOME" => Some("/home/tester/.local/state".into()),
+            _ => default_env(key),
+        }));
     }
 }

@@ -451,6 +451,8 @@ pub enum ScreenRead {
 pub struct ScreenConversionScratch {
     src_x: Vec<usize>,
     chroma_src_x: Vec<usize>,
+    chroma_src_x1: Vec<usize>,
+    pub last_convert_duration: Duration,
 }
 
 /// Single-entry latest-frame-wins slot shared between capture producer and encoder consumer.
@@ -618,6 +620,14 @@ impl LatestFrameSlot {
     pub fn delivered_frames(&self) -> u64 {
         self.inner.delivered.load(Ordering::Relaxed)
     }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .closed
+    }
 }
 
 /// Active desktop capture source feeding the call's `VideoPipeline`.
@@ -629,6 +639,7 @@ pub struct ScreenSource {
 }
 
 trait BackendControl: Send {
+    fn signal_stop(&mut self);
     fn stop(&mut self);
 }
 
@@ -754,7 +765,10 @@ impl ScreenSource {
             if out.len() != needed {
                 out.resize(needed, 0);
             }
-            match convert_screen_to_i420(frame, target, out, scratch) {
+            let convert_start = Instant::now();
+            let converted = convert_screen_to_i420(frame, target, out, scratch);
+            scratch.last_convert_duration = convert_start.elapsed();
+            match converted {
                 Ok(()) => {
                     if !min_interval.is_zero() {
                         let advanced = next_due
@@ -806,9 +820,22 @@ impl ScreenSource {
         self.last_size
     }
 
-    pub fn stop(&mut self) {
+    /// Whether capture has stopped or been cancelled.
+    pub fn is_ended(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed) || self.slot.is_closed()
+    }
+
+    /// Signals capture and portal teardown without blocking on worker thread join.
+    pub fn signal_stop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.slot.close(None);
+        if let Some(backend) = self.backend.as_mut() {
+            backend.signal_stop();
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.signal_stop();
         if let Some(mut backend) = self.backend.take() {
             backend.stop();
         }
@@ -914,9 +941,12 @@ pub fn convert_screen_to_i420(
             let cw = dst_w / 2;
             let ch = dst_h / 2;
             scratch.chroma_src_x.resize(cw, 0);
-            for (cx, slot) in scratch.chroma_src_x.iter_mut().enumerate() {
+            scratch.chroma_src_x1.resize(cw, 0);
+            for cx in 0..cw {
                 let sx0 = (cx * 2) * src_w / dst_w;
-                *slot = sx0 * bpp;
+                let sx1 = ((cx * 2 + 1) * src_w / dst_w).min(src_w - 1);
+                scratch.chroma_src_x[cx] = sx0 * bpp;
+                scratch.chroma_src_x1[cx] = sx1 * bpp;
             }
             for cy in 0..ch {
                 let sy0 = (cy * 2) * src_h / dst_h;
@@ -926,11 +956,7 @@ pub fn convert_screen_to_i420(
                 let dst_off = cy * cw;
                 for cx in 0..cw {
                     let off0 = scratch.chroma_src_x[cx];
-                    let off1 = if off0 + bpp < min_row {
-                        off0 + bpp
-                    } else {
-                        off0
-                    };
+                    let off1 = scratch.chroma_src_x1[cx];
                     let p00 = read_rgb(row0, off0, bgr);
                     let p01 = read_rgb(row0, off1, bgr);
                     let p10 = read_rgb(row1, off0, bgr);

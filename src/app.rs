@@ -691,6 +691,16 @@ pub struct UnreadRow {
     pub open: bool,
 }
 
+enum ExternalOpenOutcome {
+    File {
+        path: PathBuf,
+        result: Result<(), String>,
+    },
+    Folder {
+        result: Result<(), String>,
+    },
+}
+
 pub struct App {
     pub dirs: AppDirs,
     pub settings: Settings,
@@ -1061,6 +1071,8 @@ pub struct App {
     all_unread_kept: HashSet<(AccountId, ChatId)>,
     pub toasts: Vec<Toast>,
     pub actions: Vec<Action>,
+    external_opens_tx: async_channel::Sender<ExternalOpenOutcome>,
+    external_opens_rx: async_channel::Receiver<ExternalOpenOutcome>,
     /// Invalidates editor history when a composer closes and reopens before
     /// another frame, including a new session reusing the same account id.
     composer_undo_epoch: u64,
@@ -1903,6 +1915,7 @@ impl App {
         // With a password set, ZapFast starts locked.
         let app_lock = crate::app_lock::AppLock::new(settings.app_lock_hash.is_some());
         let tray_lockable = settings.app_lock_hash.is_some();
+        let (external_opens_tx, external_opens_rx) = async_channel::unbounded();
         let mut app = Self {
             dirs,
             settings,
@@ -2080,6 +2093,8 @@ impl App {
             all_unread_kept: HashSet::new(),
             toasts: Vec::new(),
             actions: Vec::new(),
+            external_opens_tx,
+            external_opens_rx,
             composer_undo_epoch: 0,
             prefilled: None,
             deferred_account_actions: Vec::new(),
@@ -9678,6 +9693,7 @@ impl App {
     }
 
     fn apply_actions(&mut self, ctx: &egui::Context) {
+        self.drain_external_opens();
         let deferred = std::mem::take(&mut self.deferred_account_actions);
         for (id, action) in deferred {
             let Some(index) = self.accounts.iter().position(|account| account.id == id) else {
@@ -10558,7 +10574,7 @@ impl App {
                     preview.show_album_item(path, item.id.clone(), item.card);
                 }
             }
-            Action::OpenFile(path) => self.open_in_another_app(path, crate::opener::open_detached),
+            Action::OpenFile(path) => self.start_open_in_another_app(path, ctx),
             Action::OpenLog(path) => self.backend.send(Command::OpenLog(path)),
             Action::ExportChat {
                 chat,
@@ -10597,7 +10613,16 @@ impl App {
             }
             Action::OpenFolder(path) => {
                 if path.is_dir() {
-                    if let Err(error) = crate::opener::open_detached(&path) {
+                    let tx = self.external_opens_tx.clone();
+                    let repaint = ctx.clone();
+                    if let Err(error) = std::thread::Builder::new()
+                        .name("whatsapprust-open-folder".to_owned())
+                        .spawn(move || {
+                            let result = crate::opener::open_detached(&path);
+                            let _ = tx.send_blocking(ExternalOpenOutcome::Folder { result });
+                            repaint.request_repaint();
+                        })
+                    {
                         self.toast_error(format!("Could not open the folder: {error}"));
                     }
                 } else {
@@ -13246,26 +13271,13 @@ impl App {
         }
     }
 
-    /// Opens a file in another app. A clip of ours that is playing pauses
-    /// once that app has the file, so the two do not play it at once. A file
-    /// that is gone, or that no app could open, leaves the clip playing.
-    ///
-    /// `open` is passed in, so a test hands a file over without starting
-    /// another program.
-    fn open_in_another_app(
-        &mut self,
-        path: PathBuf,
-        open: impl FnOnce(&std::path::Path) -> Result<(), String>,
-    ) {
+    fn prepare_open_in_another_app(&mut self, path: PathBuf) -> Option<PathBuf> {
         let allowed = crate::safety::can_open_attachment(&path);
         if allowed && matches!(path.try_exists(), Ok(false)) {
             self.attachment_missing(path);
+            None
         } else if allowed && path.is_file() {
-            if let Err(error) = open(&path) {
-                self.toast_error(format!("Could not open the attachment: {error}"));
-            } else {
-                self.video.hand_over(&path);
-            }
+            Some(path)
         } else {
             self.toast(crate::i18n::gettext(
                 self.locale,
@@ -13274,6 +13286,66 @@ impl App {
             if let Some(folder) = path.parent() {
                 self.actions.push(Action::OpenFolder(folder.to_owned()));
             }
+            None
+        }
+    }
+
+    fn start_open_in_another_app(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let Some(path) = self.prepare_open_in_another_app(path) else {
+            return;
+        };
+        let tx = self.external_opens_tx.clone();
+        let repaint = ctx.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("whatsapprust-open-file".to_owned())
+            .spawn(move || {
+                let result = crate::opener::open_detached(&path);
+                let _ = tx.send_blocking(ExternalOpenOutcome::File { path, result });
+                repaint.request_repaint();
+            })
+        {
+            self.toast_error(format!("Could not open the attachment: {error}"));
+        }
+    }
+
+    fn drain_external_opens(&mut self) {
+        while let Ok(outcome) = self.external_opens_rx.try_recv() {
+            match outcome {
+                ExternalOpenOutcome::File { path, result } => {
+                    self.finish_open_in_another_app(&path, result);
+                }
+                ExternalOpenOutcome::Folder { result } => {
+                    if let Err(error) = result {
+                        self.toast_error(format!("Could not open the folder: {error}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_open_in_another_app(&mut self, path: &std::path::Path, result: Result<(), String>) {
+        if let Err(error) = result {
+            self.toast_error(format!("Could not open the attachment: {error}"));
+        } else {
+            self.video.hand_over(path);
+        }
+    }
+
+    /// Opens a file in another app. A clip of ours that is playing pauses
+    /// once that app has the file, so the two do not play it at once. A file
+    /// that is gone, or that no app could open, leaves the clip playing.
+    ///
+    /// `open` is passed in, so a test hands a file over without starting
+    /// another program.
+    #[cfg(test)]
+    fn open_in_another_app(
+        &mut self,
+        path: PathBuf,
+        open: impl FnOnce(&std::path::Path) -> Result<(), String>,
+    ) {
+        if let Some(path) = self.prepare_open_in_another_app(path) {
+            let result = open(&path);
+            self.finish_open_in_another_app(&path, result);
         }
     }
 
@@ -22463,6 +22535,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn external_open_outcomes_defer_video_handover_until_launcher_succeeds() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.video.silence();
+        app.open_chat = Some("fixture@s.whatsapp.net".into());
+        let clip = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/video/sample.mp4"
+        ));
+        app.apply(
+            Action::PlayVideo {
+                message: "clip".into(),
+                path: clip.clone(),
+            },
+            &ctx,
+        );
+        assert!(app.video.is_active());
+        app.external_opens_tx
+            .send_blocking(ExternalOpenOutcome::File {
+                path: clip.clone(),
+                result: Err("no launcher worked".into()),
+            })
+            .unwrap();
+        app.drain_external_opens();
+        assert!(app.video.is_active());
+        assert!(
+            app.toasts
+                .iter()
+                .any(|toast| toast.message.contains("Could not open the attachment"))
+        );
+
+        app.external_opens_tx
+            .send_blocking(ExternalOpenOutcome::File {
+                path: clip,
+                result: Ok(()),
+            })
+            .unwrap();
+        app.drain_external_opens();
+        assert!(!app.video.is_active());
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn switching_transparency_reopens_the_window_without_losing_the_chat() {
@@ -24969,6 +25083,7 @@ mod tests {
     /// Stress A (ignored, measurement): 100 conversations through
     /// the production sweep. Run alone:
     /// `cargo test --locked --lib stress_many_conversations -- --ignored --nocapture`
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "memory measurement, run explicitly with --ignored --nocapture"]
     fn stress_many_conversations_production_sweep() {
@@ -25021,6 +25136,7 @@ mod tests {
     /// 50,000 messages (pages of 60, older first as scrolling up
     /// does). Documents intra-conversation retention: there is no
     /// bound inside one conversation today.
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "memory measurement, run explicitly with --ignored --nocapture"]
     fn stress_one_large_conversation() {
@@ -25641,6 +25757,7 @@ mod tests {
     /// Stress (ignored, measurement): 50,000 live arrivals into a
     /// hidden open chat. Resident count and process memory must
     /// stay bounded regardless of arrival volume.
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "memory measurement, run explicitly with --ignored --nocapture"]
     fn stress_hidden_open_chat_arrivals() {

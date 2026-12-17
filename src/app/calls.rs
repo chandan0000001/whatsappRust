@@ -331,7 +331,7 @@ impl App {
         if !update.remote_video || other_account {
             self.call_remote_frame = None;
         }
-        if !update.camera_on || other_account {
+        if (!update.camera_on && !update.screen_sharing) || other_account {
             self.call_local_frame = None;
         }
         // Likewise a member whose video stopped, or who left: their tile goes back to their photo.

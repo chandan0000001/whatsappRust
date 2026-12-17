@@ -1060,11 +1060,13 @@ impl VideoPipeline {
         }
     }
 
-    /// Stops any active screen capture cleanly.
+    /// Stops any active screen capture cleanly, revoking transport ownership
+    /// and draining queued desktop frames before stop signaling runs.
     fn stop_screen(&mut self) {
         if let Some(mut screen) = self.screen.take() {
             screen.stop();
         }
+        let _ = self.line.next_camera();
     }
 
     /// Whether a screen-capture session is currently running.
@@ -1698,6 +1700,9 @@ fn screen_capture_frames(
         initial.name
     );
     while controls.stopping.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+        if source.is_ended() {
+            return;
+        }
         if !publish_gate.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(5));
             continue;
@@ -1719,7 +1724,6 @@ fn screen_capture_frames(
                 tier.short_side.min(active_prof.short_side),
             )
         };
-        let proc_start = Instant::now();
         let captured = match source.read_due_into(
             budget,
             min_interval,
@@ -1742,6 +1746,7 @@ fn screen_capture_frames(
                 return;
             }
         };
+        let encode_start = Instant::now();
         let (captured, src_size, out_size) = captured;
 
         let packed = (u64::from(out_size.0 as u32) << 32)
@@ -1843,6 +1848,9 @@ fn screen_capture_frames(
                         .timestamp(clock.stamp(captured))
                         .captured_at(captured_at)
                         .build();
+                    if !publish_gate.load(Ordering::Acquire) {
+                        continue;
+                    }
                     match line.send(controls.id, frame, clock.last_us()) {
                         Sent::Stopped => break,
                         Sent::Full => {
@@ -1861,7 +1869,8 @@ fn screen_capture_frames(
                 Err(error) => log::warn!("[CALL] screen frame encode failed: {error}"),
             }
         }
-        let proc_ms = proc_start.elapsed().as_secs_f64() * 1000.0;
+        let proc_ms =
+            (scratch.last_convert_duration + encode_start.elapsed()).as_secs_f64() * 1000.0;
         if let Some((from, to)) = policy.observe(crate::screen::AdaptiveScreenInput {
             now: Instant::now(),
             network_bitrate: wanted.bitrate,
@@ -4852,6 +4861,27 @@ impl Call {
             resumed_here = true;
         }
 
+        if !self
+            .video_pipe
+            .as_ref()
+            .is_some_and(VideoPipeline::screen_running)
+        {
+            if let Some(pipe) = self.video_pipe.as_mut() {
+                pipe.stop_screen();
+                if was_camera_on {
+                    let _ = pipe.resume_camera(self.camera.clone()).await;
+                    pipe.force_keyframe();
+                }
+            }
+            if resumed_here {
+                let _ = handle.stop_video().await;
+            }
+            self.camera_wanted = was_camera_on;
+            self.media_stream_changed();
+            self.note_transition("screen share aborted before signaling");
+            return Err(anyhow!("screen capture stopped before signaling began"));
+        }
+
         let share_id = self.next_screen_share_id;
         self.next_screen_share_id = self.next_screen_share_id.wrapping_add(1).max(1);
         if let Err(error) = handle.start_screen_share(Some(share_id)).await {
@@ -4904,14 +4934,16 @@ impl Call {
         };
 
         self.note_transition("screen share stop");
+        // Revoke desktop publishing and drain queued frames before awaiting stop signaling so
+        // no desktop frame can leak during an async signaling write.
+        if let Some(pipe) = self.video_pipe.as_mut() {
+            pipe.stop_screen();
+        }
         let signaled = if was_sharing {
             handle.stop_screen_share().await
         } else {
             Ok(())
         };
-        if let Some(pipe) = self.video_pipe.as_mut() {
-            pipe.stop_screen();
-        }
 
         let mut camera_err: Option<anyhow::Error> = None;
         if restore_camera {
@@ -7114,6 +7146,26 @@ mod screen_share_tests {
         );
     }
 
+    fn recv_screen_au(
+        rx: &async_channel::Receiver<TimedVideoFrame>,
+        timeout: Duration,
+    ) -> TimedVideoFrame {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match rx.try_recv() {
+                Ok(frame) => return frame,
+                Err(async_channel::TryRecvError::Closed) => panic!("screen FrameLine closed"),
+                Err(async_channel::TryRecvError::Empty) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for encoded screen frame"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
     #[test]
     fn screen_capture_encodes_annex_b_handles_resize_and_keeps_line_monotonic() {
         let mut pipe = super::tests::pipeline_with_a_running_camera();
@@ -7169,11 +7221,7 @@ mod screen_share_tests {
             Instant::now(),
             &bgrx_small,
         );
-        let first = pipe
-            .line
-            .rx
-            .recv_blocking()
-            .expect("first encoded screen AU");
+        let first = recv_screen_au(&pipe.line.rx, Duration::from_secs(3));
         assert!(
             first
                 .data
@@ -7193,20 +7241,44 @@ mod screen_share_tests {
             Instant::now(),
             &bgrx_hd,
         );
-        let second = pipe
-            .line
-            .rx
-            .recv_blocking()
-            .expect("resized encoded screen AU");
+        let second = recv_screen_au(&pipe.line.rx, Duration::from_secs(3));
         assert!(second.timestamp >= first.timestamp);
-        let decoded_yuv = dec.decode(&second.data).expect("decode resized AU");
-        if let Some(frame) = decoded_yuv {
+        let frame = dec
+            .decode(&second.data)
+            .expect("decode resized AU")
+            .expect("resized AU must produce decoded picture");
+        {
             use openh264::formats::YUVSource;
             assert_eq!(frame.dimensions(), (640, 360));
         }
 
         pipe.stop_screen();
         assert!(!pipe.screen_running());
+        pipe.shutdown();
+    }
+
+    #[test]
+    fn stop_screen_drains_queued_frames_and_invalidates_line() {
+        let mut pipe = super::tests::pipeline_with_a_running_camera();
+        let slot = LatestFrameSlot::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let source = ScreenSource::from_slot(slot.clone(), Arc::clone(&cancel));
+        pipe.pause_camera();
+        pipe.start_screen(source, PROFILE_720P15)
+            .expect("screen capture starts");
+        pipe.enable_screen_publishing();
+
+        let bgrx = vec![96u8; 320 * 180 * 4];
+        slot.push_copy(ScreenFormat::Bgrx, 320, 180, 320 * 4, Instant::now(), &bgrx);
+        let _ = recv_screen_au(&pipe.line.rx, Duration::from_secs(3));
+        // Push another frame without reading it, then stop screen share.
+        slot.push_copy(ScreenFormat::Bgrx, 320, 180, 320 * 4, Instant::now(), &bgrx);
+        std::thread::sleep(Duration::from_millis(75));
+        pipe.stop_screen();
+        assert!(
+            pipe.line.rx.try_recv().is_err(),
+            "stop_screen must drain any queued desktop frames immediately"
+        );
         pipe.shutdown();
     }
 
@@ -7403,6 +7475,7 @@ mod screen_share_tests {
     }
 
     /// Release benchmark for §10 comparing 480p10, 720p15, 1080p30 profiles + start/stop cycles.
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "run in release mode with --nocapture"]
     fn benchmark_screen_profiles_and_cycles_release() {
@@ -7505,7 +7578,7 @@ mod screen_share_tests {
                 Instant::now(),
                 &frame_buf,
             );
-            let _ = line.rx.recv_blocking();
+            let _ = recv_screen_au(&line.rx, Duration::from_secs(3));
 
             let cpu0 = process_cpu_us();
             let wall0 = Instant::now();
@@ -7594,7 +7667,7 @@ mod screen_share_tests {
                 Instant::now(),
                 &frame_buf[..1280 * 720 * 4],
             );
-            let _ = line.rx.recv_blocking();
+            let _ = recv_screen_au(&line.rx, Duration::from_secs(3));
             cap.stop();
         }
         std::thread::sleep(Duration::from_millis(50));

@@ -381,38 +381,27 @@ mod linux {
         }
     }
 
-    /// Spawns the first working desktop launcher without blocking the caller.
+    /// Spawns the desktop's launchers with early-exit fallback without leaving
+    /// broken first choices unretried.
     pub(super) fn open_detached(path: &Path) -> Result<(), String> {
-        let mut last = String::from("no desktop launcher was found");
-        for mut command in open::commands(path) {
-            std::os::unix::process::CommandExt::process_group(&mut command, 0);
-            configure_external_command(&mut command);
-            let program = command.get_program().to_string_lossy().into_owned();
-            match command
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(mut child) => {
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
-                    return Ok(());
-                }
-                Err(error) => last = format!("{program}: {error}"),
-            }
-        }
-        Err(last)
+        open_with_timeout(path)
     }
 
     /// Runs the desktop's folder launchers with [`LAUNCH_GRACE`] fallback.
     pub(super) fn open_with_timeout(path: &Path) -> Result<(), String> {
-        let attempts: Vec<super::Attempt<'_>> = open::commands(path)
+        let mut commands = open::commands(path);
+        for command in &mut commands {
+            std::os::unix::process::CommandExt::process_group(command, 0);
+            configure_external_command(command);
+        }
+        run_commands(commands)
+    }
+
+    /// Runs `commands` sequentially with [`LAUNCH_GRACE`] fallback on early failure.
+    pub(super) fn run_commands(commands: Vec<Command>) -> Result<(), String> {
+        let attempts: Vec<super::Attempt<'_>> = commands
             .into_iter()
-            .map(|mut command| -> super::Attempt<'_> {
-                std::os::unix::process::CommandExt::process_group(&mut command, 0);
-                configure_external_command(&mut command);
+            .map(|command| -> super::Attempt<'_> {
                 let command = std::cell::RefCell::new(command);
                 Box::new(move || launch(&mut command.borrow_mut()))
             })
@@ -684,5 +673,23 @@ mod tests {
             envs.get(OsStr::new("WHATSAPPRUST_HOST_XDG_ACTIVE")),
             Some(&None)
         );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn failing_first_launcher_falls_back_to_next_launcher() {
+        use std::process::Command;
+
+        let mut fail = Command::new("sh");
+        fail.args(["-c", "exit 1"]);
+        let mut succeed = Command::new("sh");
+        succeed.args(["-c", "exit 0"]);
+        assert_eq!(linux::run_commands(vec![fail, succeed]), Ok(()));
+
+        let mut fail1 = Command::new("sh");
+        fail1.args(["-c", "exit 2"]);
+        let mut fail2 = Command::new("sh");
+        fail2.args(["-c", "exit 3"]);
+        assert!(linux::run_commands(vec![fail1, fail2]).is_err());
     }
 }

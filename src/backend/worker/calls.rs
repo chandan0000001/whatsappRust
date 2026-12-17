@@ -833,7 +833,8 @@ impl Worker {
     ) {
         let Some(runtime) = self.call.as_mut() else {
             if let Ok(mut source) = result {
-                source.stop();
+                source.signal_stop();
+                drop(tokio::task::spawn_blocking(move || source.stop()));
             }
             return;
         };
@@ -842,7 +843,8 @@ impl Worker {
             || !runtime.call.screen_share_pending()
         {
             if let Ok(mut source) = result {
-                source.stop();
+                source.signal_stop();
+                drop(tokio::task::spawn_blocking(move || source.stop()));
             }
             return;
         }
