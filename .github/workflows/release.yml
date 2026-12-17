@@ -216,9 +216,9 @@ jobs:
         run: |
           mkdir -p universal
           lipo -create \
-            target/aarch64-apple-darwin/release/zapfast \
-            target/x86_64-apple-darwin/release/zapfast \
-            -output universal/zapfast
+            target/aarch64-apple-darwin/release/whatsappRust \
+            target/x86_64-apple-darwin/release/whatsappRust \
+            -output universal/whatsappRust
           # The two release builds fill most of the runner's disk; the DMG
           # and its notarization copy need room of their own.
           rm -rf target
@@ -234,7 +234,7 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           mkdir -p dist/macos-input
-          bash packaging/macos/bundle.sh universal/zapfast dist/macos-input/ZapFast.app "$version"
+          bash packaging/macos/bundle.sh universal/whatsappRust dist/macos-input/whatsappRust.app "$version"
           cp README.md LICENSE THIRD-PARTY-NOTICES.md dist/macos-input/
 
       - name: Package, sign and notarize macOS app
@@ -245,7 +245,7 @@ jobs:
           cp "$RUNNER_TEMP/macos-packages/packages/macos-universal/dmg/"*.dmg dist/
 
       - name: Verify the notarized release app
-        run: bash packaging/macos/verify.sh "dist/zapfast-${GITHUB_REF_NAME}-macos-universal.dmg"
+        run: bash packaging/macos/verify.sh "dist/whatsappRust-${GITHUB_REF_NAME}-macos-universal.dmg"
 
       - name: Attest macOS package
         uses: crmne/native-packages/.github/actions/attest@76cc4b13f7d7cb02bfe69d520b90623bfe9c1f51 # v0.16.1
