@@ -114,6 +114,38 @@ pub(crate) fn is_gif_path(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
 }
 
+async fn acquire_conversion_permits(
+    src_w: u32,
+    src_h: u32,
+    cancel: &AtomicBool,
+) -> Result<
+    (
+        tokio::sync::SemaphorePermit<'static>,
+        tokio::sync::SemaphorePermit<'static>,
+    ),
+    LocalGifError,
+> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(LocalGifError::Cancelled);
+    }
+    let weight = conversion_weight_mib(src_w, src_h);
+    let slot_permit = tokio::time::timeout(CONVERSION_TIMEOUT, slot_semaphore().acquire())
+        .await
+        .map_err(|_| LocalGifError::TimedOut)?
+        .map_err(|_| LocalGifError::Cancelled)?;
+    let weight_permit = tokio::time::timeout(
+        CONVERSION_TIMEOUT,
+        conversion_semaphore().acquire_many(weight),
+    )
+    .await
+    .map_err(|_| LocalGifError::TimedOut)?
+    .map_err(|_| LocalGifError::Cancelled)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(LocalGifError::Cancelled);
+    }
+    Ok((slot_permit, weight_permit))
+}
+
 /// Validates and converts an on-disk GIF under memory-weighted admission control.
 pub(crate) async fn convert_file_to_mp4(
     path: &Path,
@@ -134,25 +166,40 @@ pub(crate) async fn convert_file_to_mp4(
         let mut reader = BufReader::new(file);
         validate_gif_header(&mut reader, meta.len())?
     };
-    let weight = conversion_weight_mib(src_w, src_h);
-
-    let _slot_permit = tokio::time::timeout(CONVERSION_TIMEOUT, slot_semaphore().acquire())
-        .await
-        .map_err(|_| LocalGifError::TimedOut)?
-        .map_err(|_| LocalGifError::Cancelled)?;
-    let _weight_permit = tokio::time::timeout(
-        CONVERSION_TIMEOUT,
-        conversion_semaphore().acquire_many(weight),
-    )
-    .await
-    .map_err(|_| LocalGifError::TimedOut)?
-    .map_err(|_| LocalGifError::Cancelled)?;
+    let (_slot_permit, _weight_permit) = acquire_conversion_permits(src_w, src_h, &cancel).await?;
 
     let path = path.to_path_buf();
     let temp_dir = temp_dir.to_path_buf();
     let deadline = Instant::now() + CONVERSION_TIMEOUT;
     tokio::task::spawn_blocking(move || {
         convert_file_blocking(&path, &temp_dir, &cancel, Some(deadline))
+    })
+    .await
+    .map_err(|error| LocalGifError::Encode(error.to_string()))?
+}
+
+/// Validates and converts in-memory GIF bytes under the same memory-weighted
+/// admission control used for file conversions.
+pub(crate) async fn convert_bytes_to_mp4_admitted(
+    bytes: Vec<u8>,
+    temp_dir: std::path::PathBuf,
+    cancel: std::sync::Arc<AtomicBool>,
+) -> Result<ConvertedGif, LocalGifError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(LocalGifError::Cancelled);
+    }
+    if bytes.len() as u64 > MAX_INPUT_BYTES {
+        return Err(LocalGifError::FileTooLarge);
+    }
+    let (src_w, src_h) = {
+        let mut cursor = Cursor::new(bytes.as_slice());
+        validate_gif_header(&mut cursor, bytes.len() as u64)?
+    };
+    let (_slot_permit, _weight_permit) = acquire_conversion_permits(src_w, src_h, &cancel).await?;
+
+    let deadline = Instant::now() + CONVERSION_TIMEOUT;
+    tokio::task::spawn_blocking(move || {
+        convert_bytes_to_mp4(&bytes, &temp_dir, &cancel, Some(deadline))
     })
     .await
     .map_err(|error| LocalGifError::Encode(error.to_string()))?

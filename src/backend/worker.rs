@@ -1486,7 +1486,7 @@ pub async fn run(
         early: Default::default(),
         link_watch: Default::default(),
         forward_queue: None,
-        local_gif_cancellations: HashMap::new(),
+        provisional_cancellations: HashMap::new(),
     };
     worker.load_state();
     worker.backfill();
@@ -1974,8 +1974,9 @@ struct Worker {
     early: early_events::EarlyEvents,
     /// Notices a link that stays open after a sleep but carries nothing.
     link_watch: link_watch::LinkWatch,
-    /// Cancels in-flight local GIF conversions on dismiss, chat deletion, or shutdown.
-    local_gif_cancellations: HashMap<(String, u64), Arc<std::sync::atomic::AtomicBool>>,
+    /// Cancels in-flight provisional sends (stickers, GIFs, local GIFs) on dismiss,
+    /// chat clear, or logout before they reach the archive or wire.
+    provisional_cancellations: HashMap<(String, u64), Arc<std::sync::atomic::AtomicBool>>,
     /// Serial background phone-history prefetch.
     prefetch: prefetch::State,
     chat_export: chat_export::State,
@@ -2174,8 +2175,8 @@ struct Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        for flag in self.local_gif_cancellations.values() {
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        for flag in self.provisional_cancellations.values() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -5544,6 +5545,10 @@ impl Worker {
         self.contact_generation = self.contact_generation.wrapping_add(1);
         self.privacy_generation = self.privacy_generation.wrapping_add(1);
         self.message_removals_in_flight.clear();
+        for flag in self.provisional_cancellations.values() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.provisional_cancellations.clear();
         self.send_turns.clear();
         // End any call the old account was on before its data is cleared. A runtime left standing
         // would keep running for an account that is gone, hold the next account's calls off, and
@@ -8281,7 +8286,33 @@ impl Worker {
                 "This conversation is read-only in whatsappRust",
             )
             .into_owned();
-            if matches!(&command, Command::CreatePoll { .. }) {
+            let provisional = match &command {
+                Command::SendSticker {
+                    pending_id: Some(pending_id),
+                    attempt,
+                    ..
+                }
+                | Command::SendGif {
+                    pending_id: Some(pending_id),
+                    attempt,
+                    ..
+                }
+                | Command::SendLocalGif {
+                    pending_id: Some(pending_id),
+                    attempt,
+                    ..
+                } => Some((pending_id.clone(), *attempt)),
+                _ => None,
+            };
+            if let Some((pending_id, attempt)) = provisional {
+                self.emit(Event::ProvisionalFailed {
+                    chat: chat.clone(),
+                    pending_id,
+                    attempt,
+                    error,
+                    retryable: false,
+                });
+            } else if matches!(&command, Command::CreatePoll { .. }) {
                 self.emit(Event::PollCreated {
                     chat: chat.clone(),
                     error: Some(error),
@@ -8801,14 +8832,20 @@ impl Worker {
                 pending_id,
                 attempt,
             } => {
-                if session_generation != self.privacy_generation {
-                    if let Some(pid) = &pending_id {
-                        self.local_gif_cancellations.remove(&(pid.clone(), attempt));
+                let cancelled = pending_id.as_ref().is_some_and(|pid| {
+                    self.provisional_cancellations
+                        .remove(&(pid.clone(), attempt))
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                });
+                if cancelled || session_generation != self.privacy_generation {
+                    if cancelled
+                        && let Some(path) = row.content.media().and_then(|media| media.path.clone())
+                        && path.starts_with(self.dirs.media_cache_dir())
+                        && matches!(self.archive.file_in_use(&path), Ok(false))
+                    {
+                        self.drop_cached_media(&[path]);
                     }
                     return;
-                }
-                if let Some(pid) = &pending_id {
-                    self.local_gif_cancellations.remove(&(pid.clone(), attempt));
                 }
                 self.outbound(
                     chat,
@@ -8827,7 +8864,12 @@ impl Worker {
                 attempt,
                 stage,
             } => {
-                if session_generation != self.privacy_generation {
+                if session_generation != self.privacy_generation
+                    || self
+                        .provisional_cancellations
+                        .get(&(pending_id.clone(), attempt))
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                {
                     return;
                 }
                 self.emit(Event::ProvisionalStage {
@@ -8845,9 +8887,11 @@ impl Worker {
                 error,
                 retryable,
             } => {
-                self.local_gif_cancellations
-                    .remove(&(pending_id.clone(), attempt));
-                if session_generation != self.privacy_generation {
+                let cancelled = self
+                    .provisional_cancellations
+                    .remove(&(pending_id.clone(), attempt))
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+                if cancelled || session_generation != self.privacy_generation {
                     return;
                 }
                 self.emit(Event::ProvisionalFailed {
@@ -8862,8 +8906,8 @@ impl Worker {
                 pending_id,
                 attempt,
             } => {
-                if let Some(flag) = self.local_gif_cancellations.remove(&(pending_id, attempt)) {
-                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Some(flag) = self.provisional_cancellations.get(&(pending_id, attempt)) {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
                 }
             }
             Command::SendSticker {
@@ -13847,15 +13891,27 @@ impl Worker {
         let me = self.me();
         let locale = self.locale;
         let session_generation = self.privacy_generation;
+        let cancel = self.register_provisional_cancel(&pending_id, attempt);
 
         tokio::spawn(async move {
+            let cancelled = || {
+                cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+            };
             let outcome = async {
+                if cancelled() {
+                    return Err(UploadTaskError::from(UPLOAD_CANCELLED.to_owned()));
+                }
                 let bytes = crate::upload_limits::read_file_bounded_async(
                     &path,
                     crate::upload_limits::UploadLimit::Attachment,
                 )
                 .await
                 .map_err(UploadTaskError::from_read)?;
+                if cancelled() {
+                    return Err(UploadTaskError::from(UPLOAD_CANCELLED.to_owned()));
+                }
                 if let Some(pid) = &pending_id {
                     let _ = commands.send(Command::ProvisionalStage {
                         session_generation,
@@ -13866,11 +13922,23 @@ impl Worker {
                     });
                 }
                 let prepared = prepare_sticker(&client, bytes).await?;
+                if cancelled() {
+                    return Err(UploadTaskError::from(UPLOAD_CANCELLED.to_owned()));
+                }
                 quoted_outbound(&client, &chat, &me, &dir, prepared, None, Vec::new(), quote)
                     .await
                     .map_err(UploadTaskError::from)
             }
             .await;
+            if cancelled() {
+                if let Ok((row, _)) = outcome
+                    && let Some(path) = row.content.media().and_then(|media| media.path.as_ref())
+                    && path.starts_with(&dir)
+                {
+                    let _ = tokio::fs::remove_file(path).await;
+                }
+                return;
+            }
             match outcome {
                 Ok((row, raw)) => {
                     let _ = commands.send(Command::Outbound {
@@ -13958,9 +14026,18 @@ impl Worker {
         let me = self.me();
         let locale = self.locale;
         let session_generation = self.privacy_generation;
+        let cancel = self.register_provisional_cancel(&pending_id, attempt);
 
         tokio::spawn(async move {
+            let cancelled = || {
+                cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+            };
             let outcome = async {
+                if cancelled() {
+                    return Err(UploadTaskError::from(UPLOAD_CANCELLED.to_owned()));
+                }
                 let url = gif.mp4.clone();
                 let bytes = tokio::task::spawn_blocking(move || {
                     let mut response = crate::proxy::agent()
@@ -13977,6 +14054,9 @@ impl Worker {
                 })
                 .await
                 .map_err(|error| UploadTaskError::from(error.to_string()))??;
+                if cancelled() {
+                    return Err(UploadTaskError::from(UPLOAD_CANCELLED.to_owned()));
+                }
                 if let Some(pid) = &pending_id {
                     let _ = commands.send(Command::ProvisionalStage {
                         session_generation,
@@ -13988,6 +14068,9 @@ impl Worker {
                 }
                 let mut prepared =
                     prepare_media(&client, bytes, "video/mp4", None, true, None, None).await?;
+                if cancelled() {
+                    return Err(UploadTaskError::from(UPLOAD_CANCELLED.to_owned()));
+                }
                 if let Content::Video { media, .. } = &mut prepared.content {
                     media.width = Some(gif.width);
                     media.height = Some(gif.height);
@@ -14001,6 +14084,15 @@ impl Worker {
                     .map_err(UploadTaskError::from)
             }
             .await;
+            if cancelled() {
+                if let Ok((row, _)) = outcome
+                    && let Some(path) = row.content.media().and_then(|media| media.path.as_ref())
+                    && path.starts_with(&dir)
+                {
+                    let _ = tokio::fs::remove_file(path).await;
+                }
+                return;
+            }
             match outcome {
                 Ok((row, raw)) => {
                     let _ = commands.send(Command::Outbound {
@@ -14108,17 +14200,19 @@ impl Worker {
         let me = self.me();
         let locale = self.locale;
         let session_generation = self.privacy_generation;
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if let Some(pid) = &pending_id {
-            self.local_gif_cancellations
-                .insert((pid.clone(), attempt), Arc::clone(&cancel));
-        }
+        let cancel = self
+            .register_provisional_cancel(&pending_id, attempt)
+            .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
 
         tokio::spawn(async move {
             let outcome = async {
-                let converted = super::local_gif::convert_file_to_mp4(&path, &dir, cancel)
-                    .await
-                    .map_err(|error| UploadTaskError::from_local_gif(locale, &path, &error))?;
+                let converted =
+                    super::local_gif::convert_file_to_mp4(&path, &dir, Arc::clone(&cancel))
+                        .await
+                        .map_err(|error| UploadTaskError::from_local_gif(locale, &path, &error))?;
+                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(UploadTaskError::from(UPLOAD_CANCELLED.to_owned()));
+                }
                 if let Some(pid) = &pending_id {
                     let _ = commands.send(Command::ProvisionalStage {
                         session_generation,
@@ -14129,6 +14223,9 @@ impl Worker {
                     });
                 }
                 let prepared = prepare_converted_gif(&client, converted, None).await?;
+                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(UploadTaskError::from(UPLOAD_CANCELLED.to_owned()));
+                }
                 quoted_outbound(
                     &client, &chat, &me, &dir, prepared, caption, mentions, quote,
                 )
@@ -14136,6 +14233,15 @@ impl Worker {
                 .map_err(UploadTaskError::from)
             }
             .await;
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                if let Ok((row, _)) = outcome
+                    && let Some(path) = row.content.media().and_then(|media| media.path.as_ref())
+                    && path.starts_with(&dir)
+                {
+                    let _ = tokio::fs::remove_file(path).await;
+                }
+                return;
+            }
             match outcome {
                 Ok((row, raw)) => {
                     let _ = commands.send(Command::Outbound {
@@ -14176,6 +14282,24 @@ impl Worker {
                 }
             }
         });
+    }
+
+    /// Registers a per-attempt cancellation flag for an active provisional send,
+    /// pruning stale already-cancelled flags if the map grows large.
+    fn register_provisional_cancel(
+        &mut self,
+        pending_id: &Option<String>,
+        attempt: u64,
+    ) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        let pid = pending_id.as_ref()?;
+        if self.provisional_cancellations.len() >= 512 {
+            self.provisional_cancellations
+                .retain(|_, flag| !flag.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.provisional_cancellations
+            .insert((pid.clone(), attempt), Arc::clone(&flag));
+        Some(flag)
     }
 
     /// Archives and sends an uploaded attachment message, then resolves its turn.
@@ -16293,16 +16417,13 @@ async fn prepare_media(
                 .map(|(dir, _)| dir.to_path_buf())
                 .unwrap_or_else(std::env::temp_dir);
             let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let deadline = Instant::now() + super::local_gif::CONVERSION_TIMEOUT;
-            let converted = tokio::task::spawn_blocking(move || {
-                super::local_gif::convert_bytes_to_mp4(&bytes, &temp_dir, &cancel, Some(deadline))
-            })
-            .await
-            .map_err(|error| UploadTaskError::from(error.to_string()))?
-            .map_err(|error| {
-                let synthetic = PathBuf::from(file_name.unwrap_or("animation.gif"));
-                UploadTaskError::from_local_gif(locale, &synthetic, &error)
-            })?;
+            let converted =
+                super::local_gif::convert_bytes_to_mp4_admitted(bytes, temp_dir, cancel)
+                    .await
+                    .map_err(|error| {
+                        let synthetic = PathBuf::from(file_name.unwrap_or("animation.gif"));
+                        UploadTaskError::from_local_gif(locale, &synthetic, &error)
+                    })?;
             prepare_converted_gif(client, converted, uploading).await
         }
         crate::upload_limits::SniffedMedia::Video {
@@ -24137,7 +24258,7 @@ mod receipt_tests {
             early: Default::default(),
             link_watch: Default::default(),
             forward_queue: None,
-            local_gif_cancellations: HashMap::new(),
+            provisional_cancellations: HashMap::new(),
         };
         worker.archive.set_meta("me_pn", ME).unwrap();
         (worker, events_rx, inbox, wa_events)
@@ -28954,10 +29075,10 @@ mod receipt_tests {
         {
             let (mut worker, _, _, _) = worker();
             worker
-                .local_gif_cancellations
+                .provisional_cancellations
                 .insert(("local-pending-1".into(), 1), Arc::clone(&flag1));
             worker
-                .local_gif_cancellations
+                .provisional_cancellations
                 .insert(("local-pending-2".into(), 1), Arc::clone(&flag2));
 
             worker
@@ -28971,6 +29092,114 @@ mod receipt_tests {
         }
         // Dropping Worker sets remaining active conversion cancellation flags.
         assert!(flag2.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn cancel_provisional_blocks_queued_outbound_and_stage_before_transmission() {
+        let (mut worker, events, mut commands, _) = receipt_tests::worker();
+        let directory = tempfile::tempdir().unwrap();
+        let store = whatsapp_rust::store::SqliteStore::open(
+            directory.path().join("session.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let bot = Bot::builder().with_backend(store).build().await.unwrap();
+        worker.client = Some(bot.client());
+        worker.archive.ensure_chat(PEER, "Peer").unwrap();
+
+        let chat: ChatId = PEER.into();
+        let cache = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache).unwrap();
+        let cached = cache.join("cancelled-provisional.webp");
+        std::fs::write(&cached, b"webp-bytes").unwrap();
+
+        let pid: String = "pending-cancel-1".into();
+        let flag = worker
+            .register_provisional_cancel(&Some(pid.clone()), 1)
+            .expect("registers flag");
+        // User cancels before queued stage/outbound commands run on the worker.
+        worker
+            .handle_command(Command::CancelProvisional {
+                pending_id: pid.clone(),
+                attempt: 1,
+            })
+            .await;
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+
+        let mut row = own_message("server-after-cancel", 510);
+        let mut media_info = media(None, None, None, None);
+        media_info.path = Some(cached.clone());
+        row.content = Content::Sticker {
+            media: media_info,
+            animated: false,
+            audio: None,
+        };
+        worker
+            .handle_command(Command::ProvisionalStage {
+                session_generation: worker.privacy_generation,
+                chat: chat.clone(),
+                pending_id: pid.clone(),
+                attempt: 1,
+                stage: crate::model::ProvisionalStage::Uploading,
+            })
+            .await;
+        worker
+            .handle_command(Command::Outbound {
+                session_generation: worker.privacy_generation,
+                chat: chat.clone(),
+                row: Box::new(row),
+                raw: wa::Message::text("never-send").encode_to_vec(),
+                turn: None,
+                pending_id: Some(pid.clone()),
+                attempt: 1,
+            })
+            .await;
+        tokio::task::yield_now().await;
+
+        assert!(
+            worker.archive.messages(&chat, None, 50).unwrap().is_empty(),
+            "cancelled provisional item must never enter archive"
+        );
+        assert!(worker.awaiting_ack.is_empty());
+        assert!(commands.try_recv().is_err());
+        assert!(
+            !cached.exists(),
+            "cancelled cached media should be cleaned up"
+        );
+        assert!(events.try_iter().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn read_only_chat_fails_provisional_send_instead_of_leaving_pending() {
+        let (mut worker, events, _, _) = receipt_tests::worker();
+        let group: ChatId = "120363000000000001@g.us".into();
+        worker.archive.ensure_chat(&group, "Announcement").unwrap();
+        worker
+            .archive
+            .set_group_info(&group, Some("Announcement"), &[], true)
+            .unwrap();
+
+        worker
+            .handle_command(Command::SendSticker {
+                chat: group.clone(),
+                path: PathBuf::from("ro-sticker.webp"),
+                quoting: None,
+                pending_id: Some("ro-pending-1".into()),
+                attempt: 1,
+            })
+            .await;
+
+        let emitted: Vec<_> = events.try_iter().collect();
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            Event::ProvisionalFailed {
+                chat,
+                pending_id,
+                attempt: 1,
+                retryable: false,
+                ..
+            } if chat == &group && pending_id == "ro-pending-1"
+        )));
     }
 
     #[tokio::test]

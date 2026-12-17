@@ -6709,6 +6709,13 @@ impl App {
                 attempt,
             });
         }
+        let cleared_ids: HashSet<String> = self
+            .account()
+            .provisional_sends
+            .values()
+            .filter(|pending| pending.chat == id)
+            .map(|pending| pending.id.clone())
+            .collect();
         self.account_mut()
             .provisional_sends
             .retain(|_, pending| pending.chat != id);
@@ -6732,9 +6739,12 @@ impl App {
         let reaction = self.reaction_target.clone();
         let (editing_gone, reply_gone, reaction_gone) = {
             let conversation = self.conversations.entry(id.to_owned()).or_default();
-            conversation
-                .messages
-                .retain(|message| message.timestamp > through);
+            for pid in &cleared_ids {
+                conversation.rows.remove(pid);
+            }
+            conversation.messages.retain(|message| {
+                !cleared_ids.contains(&message.id) && message.timestamp > through
+            });
             conversation.requested = true;
             conversation.complete = true;
             conversation.phone_exhausted = true;
@@ -8202,10 +8212,44 @@ impl App {
         (pending_id, me, now.max(last_ts), account_id)
     }
 
+    fn count_provisional_local_gifs(pending: &[Staged], view_once: bool) -> usize {
+        if view_once {
+            return 0;
+        }
+        enum Run<'a> {
+            Other,
+            Files(Vec<&'a std::path::Path>),
+        }
+        let mut runs: Vec<Run<'_>> = Vec::new();
+        for staged in pending {
+            match &staged.item {
+                Pending::Picture { .. } | Pending::Document(_) => runs.push(Run::Other),
+                Pending::File(path) => match runs.last_mut() {
+                    Some(Run::Files(paths)) => paths.push(path.as_path()),
+                    _ => runs.push(Run::Files(vec![path.as_path()])),
+                },
+            }
+        }
+        runs.into_iter()
+            .filter(|run| match run {
+                Run::Files(paths) => {
+                    paths.len() == 1 && crate::backend::local_gif::is_gif_path(paths[0])
+                }
+                Run::Other => false,
+            })
+            .count()
+    }
+
     fn admit_provisional_send(&mut self, chat: &ChatId, retry: bool) -> bool {
+        self.admit_provisional_count(chat, retry, 1)
+    }
+
+    fn admit_provisional_count(&mut self, chat: &ChatId, retry: bool, additional: usize) -> bool {
         let account = self.account();
         if !retry {
-            if account.provisional_sends.len() >= crate::account::MAX_PROVISIONAL_SENDS {
+            if account.provisional_sends.len().saturating_add(additional)
+                > crate::account::MAX_PROVISIONAL_SENDS
+            {
                 self.toast_error(
                     crate::i18n::gettext(
                         self.locale,
@@ -8228,7 +8272,11 @@ impl App {
                 return false;
             }
         }
-        if account.inflight_provisional_count() >= crate::account::MAX_INFLIGHT_PROVISIONAL_SENDS {
+        if account
+            .inflight_provisional_count()
+            .saturating_add(additional)
+            > crate::account::MAX_INFLIGHT_PROVISIONAL_SENDS
+        {
             self.toast_error(
                 crate::i18n::gettext(
                     self.locale,
@@ -9014,15 +9062,13 @@ impl App {
             );
             return;
         }
-        // If sending a single local GIF directly (not as a document), admit into
-        // provisional capacity before clearing the staged strip or draft.
-        let solo_local_gif = !self.pending_view_once
-            && self.pending.len() == 1
-            && matches!(
-                &self.pending[0].item,
-                Pending::File(path) if crate::backend::local_gif::is_gif_path(path)
-            );
-        if solo_local_gif && !self.admit_provisional_send(&chat, false) {
+        // If sending any solo local GIF run directly (including inside a mixed
+        // strip), admit into provisional capacity before clearing the staged strip or draft.
+        let provisional_local_gifs =
+            App::count_provisional_local_gifs(&self.pending, self.pending_view_once);
+        if provisional_local_gifs > 0
+            && !self.admit_provisional_count(&chat, false, provisional_local_gifs)
+        {
             let restore_mentions = self.composer.trim().is_empty() && self.editing.is_none();
             self.restore_text(&chat, caption);
             if restore_mentions {
@@ -34385,6 +34431,95 @@ mod optimistic_motion_tests {
             active_motion_entries,
             elapsed_ms,
         );
+    }
+
+    #[test]
+    fn mixed_strip_checks_provisional_gif_capacity_before_consuming_draft() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let chat: ChatId = "peer@s.whatsapp.net".into();
+        app.chats.push(Chat::new(chat.clone(), "Peer".into()));
+        app.open_chat = Some(chat.clone());
+        let ctx = egui::Context::default();
+
+        for i in 0..crate::account::MAX_INFLIGHT_PROVISIONAL_SENDS {
+            app.apply(
+                Action::SendSticker(PathBuf::from(format!("inflight-{i}.webp"))),
+                &ctx,
+            );
+        }
+        let _ = std::iter::from_fn(|| commands.try_recv().ok()).count();
+
+        app.stage(Pending::File(PathBuf::from("anim.gif")));
+        app.stage(Pending::Picture {
+            width: 2,
+            height: 2,
+            rgba: std::sync::Arc::new(vec![255; 16]),
+            texture: None,
+        });
+        app.composer = "keep this caption".into();
+        app.reply_to = Some(crate::model::ReplyTarget {
+            id: "quote-1".into(),
+            chat: None,
+        });
+        let _ = std::iter::from_fn(|| commands.try_recv().ok()).count();
+
+        let account_id = app.account().id.clone();
+        let caption = std::mem::take(&mut app.composer);
+        app.send_pending(account_id, chat, caption, Vec::new());
+        assert_eq!(app.pending.len(), 2, "mixed strip must remain staged");
+        assert_eq!(app.composer, "keep this caption");
+        assert!(app.reply_to.is_some());
+        assert!(
+            !std::iter::from_fn(|| commands.try_recv().ok()).any(|c| matches!(
+                c,
+                Command::SendLocalGif { .. }
+                    | Command::SendFiles { .. }
+                    | Command::SendImage { .. }
+            ))
+        );
+    }
+
+    #[test]
+    fn chat_cleared_removes_newer_provisional_rows_while_keeping_newer_confirmed_rows() {
+        let mut app = app();
+        let (backend, _commands) = Backend::recording();
+        app.backend = backend;
+        let chat: ChatId = "peer@s.whatsapp.net".into();
+        app.chats.push(Chat::new(chat.clone(), "Peer".into()));
+        app.open_chat = Some(chat.clone());
+        let ctx = egui::Context::default();
+
+        app.apply(Action::SendSticker(PathBuf::from("pending.webp")), &ctx);
+        let pending_id = app
+            .account()
+            .provisional_sends
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let through = app
+            .conversations
+            .get(&chat)
+            .unwrap()
+            .message(&pending_id)
+            .unwrap()
+            .timestamp
+            - 100;
+        let mut confirmed = message(&chat, "confirmed-newer", through + 50);
+        confirmed.from_me = false;
+        app.conversations
+            .get_mut(&chat)
+            .unwrap()
+            .messages
+            .push(confirmed);
+
+        app.handle_chat_cleared(&chat, through, true);
+        let conv = app.conversations.get(&chat).unwrap();
+        assert!(conv.message(&pending_id).is_none());
+        assert!(conv.message("confirmed-newer").is_some());
+        assert!(app.account().provisional_sends.is_empty());
     }
 
     #[test]
