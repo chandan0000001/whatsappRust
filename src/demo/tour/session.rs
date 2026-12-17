@@ -398,17 +398,55 @@ fn quote(app: &App, chat: &str, target: crate::model::ReplyTarget) -> Option<Quo
 }
 
 fn outgoing(app: &App, chat: &str, content: Content) -> Message {
-    let count = app
-        .conversations
-        .get(chat)
-        .map_or(0, |chat| chat.messages.len());
+    let next = app.conversations.get(chat).map_or(0, |conversation| {
+        conversation
+            .messages
+            .iter()
+            .filter_map(|message| message.id.strip_prefix("tour-")?.parse::<usize>().ok())
+            .max()
+            .map_or(conversation.messages.len(), |max| {
+                max.saturating_add(1).max(conversation.messages.len())
+            })
+    });
     super::super::message(
         chat,
-        &format!("tour-{count}"),
+        &format!("tour-{next}"),
         true,
         crate::util::now(),
         content,
     )
+}
+
+#[cfg(test)]
+mod tour_session_id_tests {
+    use super::*;
+
+    #[test]
+    fn outgoing_tour_ids_stay_unique_after_provisional_reconciliation() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            crate::settings::Settings::default(),
+        );
+        let chat = "1@s.whatsapp.net";
+        app.conversations.insert(chat.into(), Default::default());
+        let first = outgoing(&app, chat, Content::text("first"));
+        append(&mut app, first);
+        append(
+            &mut app,
+            super::super::super::message(chat, "pending-1", true, crate::util::now(), Content::text("temp")),
+        );
+        let sticker = outgoing(&app, chat, Content::text("sticker"));
+        let sticker_id = sticker.id.clone();
+        // Simulate provisional replacement in-place so total message count stays unchanged.
+        app.conversations.get_mut(chat).unwrap().messages.pop();
+        append(&mut app, sticker);
+
+        let poll = outgoing(&app, chat, Content::text("poll"));
+        assert_ne!(poll.id, sticker_id);
+        assert_eq!(sticker_id, "tour-2");
+        assert_eq!(poll.id, "tour-3");
+    }
 }
 
 pub(super) fn update_chat_last(app: &mut App, row: &Message) {

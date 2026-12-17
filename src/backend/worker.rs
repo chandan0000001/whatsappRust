@@ -13909,7 +13909,10 @@ impl Worker {
                         pending_id,
                         attempt,
                         error: refusal_error_text(self.locale, reason),
-                        retryable: true,
+                        retryable: !matches!(
+                            reason,
+                            Refusal::QuoteUnavailable | Refusal::UnsupportedViewOnce
+                        ),
                     });
                 } else {
                     self.refuse(chat, quoting, Unsent::Sticker, reason);
@@ -14062,7 +14065,10 @@ impl Worker {
                         pending_id,
                         attempt,
                         error: refusal_error_text(self.locale, reason),
-                        retryable: true,
+                        retryable: !matches!(
+                            reason,
+                            Refusal::QuoteUnavailable | Refusal::UnsupportedViewOnce
+                        ),
                     });
                 } else {
                     self.refuse(chat, quoting, Unsent::Gif, reason);
@@ -14221,7 +14227,10 @@ impl Worker {
                         pending_id,
                         attempt,
                         error: refusal_error_text(self.locale, reason),
-                        retryable: true,
+                        retryable: !matches!(
+                            reason,
+                            Refusal::QuoteUnavailable | Refusal::UnsupportedViewOnce
+                        ),
                     });
                 } else {
                     self.refuse(chat, quoting, Unsent::Gif, reason);
@@ -32974,5 +32983,29 @@ mod local_gif_upload_error_tests {
             crate::upload_limits::UploadFailure::LocalTooLarge(ref rejection)
                 if rejection.actual_bytes == 20_000_000
         ));
+    }
+
+    #[test]
+    fn revoked_quote_provisional_sticker_fails_non_retryably() {
+        let (mut worker, events, _, _) = super::receipt_tests::worker();
+        worker.send_sticker(
+            "1@s.whatsapp.net".to_owned(),
+            PathBuf::from("missing.webp"),
+            Some(crate::model::ReplyTarget {
+                id: "revoked-msg".to_owned(),
+                chat: None,
+            }),
+            Some("pending-1".to_owned()),
+            1,
+        );
+        let failed = std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+            Event::ProvisionalFailed {
+                pending_id,
+                retryable,
+                ..
+            } => Some((pending_id, retryable)),
+            _ => None,
+        });
+        assert_eq!(failed, Some(("pending-1".to_owned(), false)));
     }
 }
