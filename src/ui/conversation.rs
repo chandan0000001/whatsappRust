@@ -15936,8 +15936,11 @@ END:VCARD"
                 .accesskit_update
                 .expect("accessibility tree");
             let hint_matches = tree.nodes.iter().any(|(_, node)| {
-                node.label().is_some_and(|text| text.contains("Use Retry to try again"))
-                    || node.value().is_some_and(|text| text.contains("Use Retry to try again"))
+                node.label()
+                    .is_some_and(|text| text.contains("Use Retry to try again"))
+                    || node
+                        .value()
+                        .is_some_and(|text| text.contains("Use Retry to try again"))
             });
             assert!(
                 hint_matches,

@@ -1009,10 +1009,11 @@ mod tests {
         use whatsapp_rust::{
             MediaReuploadError, MediaReuploadPhase, wacore::media_retry::MediaRetryResult,
         };
-        let timeout_err = super::super::classify_reupload_result(Err(MediaReuploadError::Timeout {
-            phase: MediaReuploadPhase::Notification,
-        }))
-        .unwrap_err();
+        let timeout_err =
+            super::super::classify_reupload_result(Err(MediaReuploadError::Timeout {
+                phase: MediaReuploadPhase::Notification,
+            }))
+            .unwrap_err();
         assert!(
             !is_permanent_status_error(&timeout_err),
             "reupload timeout must stay transient: {timeout_err}"

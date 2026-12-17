@@ -1924,11 +1924,10 @@ mod tests {
     /// A Windows checkout may turn its line endings into CRLF.
     #[test]
     fn the_shipped_omarchy_hook_has_not_drifted() {
-        let expected = fastframe_theme::omarchy::hook_script(crate::identity::EXECUTABLE)
-            .replace(
-                &format!("/{}/themes", crate::identity::EXECUTABLE),
-                &format!("/{}/themes", crate::identity::SLUG),
-            );
+        let expected = fastframe_theme::omarchy::hook_script(crate::identity::EXECUTABLE).replace(
+            &format!("/{}/themes", crate::identity::EXECUTABLE),
+            &format!("/{}/themes", crate::identity::SLUG),
+        );
         assert_eq!(
             include_str!("../contrib/omarchy/whatsappRust-theme").replace("\r\n", "\n"),
             expected

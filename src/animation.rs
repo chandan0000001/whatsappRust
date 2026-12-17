@@ -123,13 +123,7 @@ impl Inbox {
     }
 
     fn drain(&self) -> Vec<Delivery> {
-        std::mem::take(
-            &mut self
-                .0
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .deliveries,
-        )
+        std::mem::take(&mut self.0.lock().unwrap_or_else(|p| p.into_inner()).deliveries)
     }
 
     fn clear_and_bump(&self) {

@@ -919,8 +919,7 @@ impl Worker {
             .and_then(|at| at.parse::<u64>().ok())
             .is_some_and(|at| {
                 at > 0
-                    && (crate::util::now().max(0) as u64).saturating_sub(at)
-                        < NO_REF_COOLDOWN_SECS
+                    && (crate::util::now().max(0) as u64).saturating_sub(at) < NO_REF_COOLDOWN_SECS
             });
         if !on_cooldown {
             return false;

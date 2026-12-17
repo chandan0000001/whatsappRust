@@ -688,8 +688,7 @@ fn controls_height(ui: &egui::Ui, locale: Locale, available_width: f32, call: &C
         return CONTROL;
     }
     let switch_label = gettext(locale, "Switch to voice");
-    let switch_width =
-        theme::soft_button_width(ui, &switch_label, true) + 4.0 + CONTROL_GAP;
+    let switch_width = theme::soft_button_width(ui, &switch_label, true) + 4.0 + CONTROL_GAP;
     if round_width + switch_width > available_width {
         CONTROL + 38.0
     } else {
@@ -1795,60 +1794,73 @@ mod tests {
         ctx.enable_accesskit();
         let mut collect_labels =
             |call: &crate::calls::CallUpdate, width: f32| -> Vec<(String, egui::Rect)> {
-            let area = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 280.0));
-            let mut out = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(area),
-                    ..Default::default()
-                },
-                |ui| {
-                    bottom_row(
-                        ui,
-                        area,
-                        controls_height(ui, app.locale, area.width(), call),
-                        |ui| controls(ui, &mut app, call, &palette),
-                    );
-                },
-            );
-            out.textures_delta.clear();
-            out.platform_output
-                .accesskit_update
-                .map(|tree| {
-                    tree.nodes
-                        .into_iter()
-                        .filter_map(|(_, n)| {
-                            let label = n.label()?.to_owned();
-                            let b = n.bounds()?;
-                            Some((
-                                label,
-                                Rect::from_min_max(
-                                    egui::pos2(b.x0 as f32, b.y0 as f32),
-                                    egui::pos2(b.x1 as f32, b.y1 as f32),
-                                ),
-                            ))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+                let area = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 280.0));
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(area),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        bottom_row(
+                            ui,
+                            area,
+                            controls_height(ui, app.locale, area.width(), call),
+                            |ui| controls(ui, &mut app, call, &palette),
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+                out.platform_output
+                    .accesskit_update
+                    .map(|tree| {
+                        tree.nodes
+                            .into_iter()
+                            .filter_map(|(_, n)| {
+                                let label = n.label()?.to_owned();
+                                let b = n.bounds()?;
+                                Some((
+                                    label,
+                                    Rect::from_min_max(
+                                        egui::pos2(b.x0 as f32, b.y0 as f32),
+                                        egui::pos2(b.x1 as f32, b.y1 as f32),
+                                    ),
+                                ))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
 
         let gv_labels = collect_labels(&group_video, 640.0);
         let oo_labels = collect_labels(&one_to_one, 640.0);
         let ga_labels = collect_labels(&group_audio, 640.0);
         let has_share = |labels: &[(String, Rect)]| labels.iter().any(|(l, _)| l == "Share screen");
         #[cfg(target_os = "linux")]
-        assert!(has_share(&gv_labels), "group video must render Share screen button: {gv_labels:?}");
-        assert!(!has_share(&oo_labels), "1:1 video must not render Share screen button");
-        assert!(!has_share(&ga_labels), "group audio must not render Share screen button");
+        assert!(
+            has_share(&gv_labels),
+            "group video must render Share screen button: {gv_labels:?}"
+        );
+        assert!(
+            !has_share(&oo_labels),
+            "1:1 video must not render Share screen button"
+        );
+        assert!(
+            !has_share(&ga_labels),
+            "group audio must not render Share screen button"
+        );
 
         // Narrow window with active 1:1 video stacks Switch to voice so Hang up is not clipped.
         let narrow = collect_labels(&one_to_one, 352.0);
         assert!(
-            narrow.iter().any(|(l, r)| l == "Switch to voice" && r.right() <= 352.5),
+            narrow
+                .iter()
+                .any(|(l, r)| l == "Switch to voice" && r.right() <= 352.5),
             "narrow Switch to voice missing or clipped: {narrow:?}"
         );
         assert!(
-            narrow.iter().any(|(l, r)| l == "Hang up" && r.right() <= 352.5),
+            narrow
+                .iter()
+                .any(|(l, r)| l == "Hang up" && r.right() <= 352.5),
             "narrow Hang up missing or clipped: {narrow:?}"
         );
     }

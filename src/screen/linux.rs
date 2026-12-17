@@ -742,7 +742,8 @@ fn run_pipewire_loop(
                 spa::buffer::DataType::MemFd => {
                     let fd = data.fd();
                     let map_offset = data.as_raw().mapoffset as usize;
-                    if let Some(mapped) = map_memfd_slice(fd, map_offset, chunk_offset, chunk_size) {
+                    if let Some(mapped) = map_memfd_slice(fd, map_offset, chunk_offset, chunk_size)
+                    {
                         st.slot.push_copy(
                             fmt,
                             width,
@@ -939,7 +940,9 @@ fn map_memfd_slice(
     }
     // SAFETY: `_SC_PAGESIZE` query has no preconditions.
     let page_raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    let page_size = usize::try_from(page_raw).ok().filter(|&p| p > 0 && p.is_power_of_two())?;
+    let page_size = usize::try_from(page_raw)
+        .ok()
+        .filter(|&p| p > 0 && p.is_power_of_two())?;
     let aligned_offset = total_offset & !(page_size - 1);
     let in_map_offset = total_offset - aligned_offset;
     let map_len = in_map_offset.checked_add(size)?;
