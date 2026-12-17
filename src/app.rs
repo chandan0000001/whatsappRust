@@ -6477,6 +6477,23 @@ impl App {
                 self.new_contact_dialog_request = None;
                 self.new_contact_pending = false;
                 let account = self.account().id.clone();
+                let cancelled: Vec<(String, u64)> = self
+                    .account()
+                    .provisional_sends
+                    .values()
+                    .filter(|pending| {
+                        !matches!(pending.stage, crate::model::ProvisionalStage::Failed(_))
+                    })
+                    .map(|pending| (pending.id.clone(), pending.attempt))
+                    .collect();
+                for (pending_id, attempt) in cancelled {
+                    self.backend.send(Command::CancelProvisional {
+                        pending_id,
+                        attempt,
+                    });
+                }
+                self.account_mut().provisional_sends.clear();
+                self.motion.borrow_mut().clear_account(&account);
                 self.poll_voting.clear();
                 self.interactive_sending.clear();
                 self.poll_creating = false;
@@ -34431,6 +34448,98 @@ mod optimistic_motion_tests {
             active_motion_entries,
             elapsed_ms,
         );
+    }
+
+    #[test]
+    fn logout_clears_provisional_sends_and_motion_without_touching_other_accounts() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let ctx = egui::Context::default();
+        let chat: ChatId = "peer@s.whatsapp.net".into();
+        app.chats.push(Chat::new(chat.clone(), "Peer".into()));
+        app.open_chat = Some(chat.clone());
+
+        // Fill Account 1 provisional capacity completely so a leaked table would lock out relink.
+        for i in 0..crate::account::MAX_PROVISIONAL_SENDS {
+            app.apply(
+                Action::SendSticker(PathBuf::from(format!("stuck-{i}.webp"))),
+                &ctx,
+            );
+            let pending: Vec<(ChatId, String, u64)> = app
+                .account()
+                .provisional_sends
+                .values()
+                .filter(|p| !matches!(p.stage, crate::model::ProvisionalStage::Failed(_)))
+                .map(|p| (p.chat.clone(), p.id.clone(), p.attempt))
+                .collect();
+            for (c, pid, attempt) in pending {
+                app.apply_backend_event(
+                    Event::ProvisionalFailed {
+                        chat: c,
+                        pending_id: pid,
+                        attempt,
+                        error: "offline".into(),
+                        retryable: true,
+                    },
+                    true,
+                );
+            }
+        }
+        assert_eq!(
+            app.account().provisional_sends.len(),
+            crate::account::MAX_PROVISIONAL_SENDS
+        );
+        // Add Account 2 with its own active provisional item & motion state.
+        let (mut second, _sec_cmds) = {
+            let (backend2, sec_cmds) = Backend::recording();
+            let mut acc2 = crate::account::Account::detached(
+                &app.dirs,
+                AccountId::parse("2").unwrap(),
+                crate::settings::AccountSettings::default(),
+            )
+            .unwrap()
+            .0;
+            acc2.backend = backend2;
+            acc2.link = LinkStatus::Connected;
+            acc2.chats.push(Chat::new(chat.clone(), "Peer 2".into()));
+            acc2.open_chat = Some(chat.clone());
+            (acc2, sec_cmds)
+        };
+        let acc2_id = second.id.clone();
+        second.provisional_sends.insert(
+            "acc2-pending-1".into(),
+            crate::model::ProvisionalSend {
+                id: "acc2-pending-1".into(),
+                chat: chat.clone(),
+                attempt: 1,
+                payload: crate::model::ProvisionalPayload::Sticker {
+                    path: PathBuf::from("acc2.webp"),
+                },
+                quoting: None,
+                poster: None,
+                stage: crate::model::ProvisionalStage::Uploading,
+                retryable: true,
+            },
+        );
+        app.accounts.push(second);
+        app.motion
+            .borrow_mut()
+            .queue_entrance(&acc2_id, &chat, "acc2-pending-1");
+        let _ = std::iter::from_fn(|| commands.try_recv().ok()).count();
+
+        // Unlink Account 1.
+        app.apply_backend_event(Event::Link(LinkStatus::LoggedOut), true);
+        assert!(app.account().provisional_sends.is_empty());
+        assert!(app.conversations.is_empty());
+        // Account 2 keeps its provisional state and motion state intact.
+        assert_eq!(app.accounts[1].provisional_sends.len(), 1);
+        assert_eq!(app.motion.borrow().active_entrance_count(), 1);
+
+        // Relinking Account 1 lets new provisional sends admit cleanly.
+        app.apply_backend_event(Event::Link(LinkStatus::Connected), true);
+        assert!(app.queue_provisional_sticker(&ctx, chat, PathBuf::from("fresh.webp"), None));
+        assert_eq!(app.account().provisional_sends.len(), 1);
     }
 
     #[test]

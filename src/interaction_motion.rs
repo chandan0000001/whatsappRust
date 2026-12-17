@@ -536,6 +536,21 @@ impl InteractionMotion {
         }
     }
 
+    /// Clears all motion state tied to `account` (for instance on logout/unlink)
+    /// without disturbing other accounts.
+    pub fn clear_account(&mut self, account: &AccountId) {
+        self.entrances.retain(|e| e.key.0 != *account);
+        self.autoplays.retain(|e| e.key.0 != *account);
+        self.media_reveals.retain(|e| e.key.0 != *account);
+        if self
+            .smooth_follow
+            .as_ref()
+            .is_some_and(|s| s.account == *account)
+        {
+            self.smooth_follow = None;
+        }
+    }
+
     /// Helper matching `fastframe_ui::motion::Speed::Quick` duration cleanly.
     pub fn quick_seconds(ui: &egui::Ui) -> f32 {
         Speed::Quick.seconds(ui)
