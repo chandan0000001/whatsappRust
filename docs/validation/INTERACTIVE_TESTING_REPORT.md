@@ -1,15 +1,15 @@
-# Interactive testing report (Phases 17–25 — running document)
+# Interactive testing report (Phases 17–26A — running document)
 
-Current consolidated integration branch: `integration/stable` (branched from `feature/media-attachments-view-once` `5ad5a0a`; call-navigation fix commit `43dbb79`).
-Recovery reference created prior to consolidation: `backup/phase24d-validated` (`5ad5a0a`).
+Current recovery & testing branch: `fix/security-and-data-integrity` (branched from `integration/stable` `b8c2c58`).
+Recovery references created prior to consolidation & recovery: `backup/phase24d-validated` (`5ad5a0a`), `backup/phase25-integration-stable` (`b8c2c58`).
 This file is the running issue list for maintainer-led testing: findings are appended as the maintainer reports them, each with reproduction, root cause, fix commit, and re-verification status. Untested sections of `docs/validation/LIVE_ACCOUNT_CHECKLIST.md` remain **PENDING** until the maintainer confirms them directly.
 
-## Ready for live maintainer launch (`integration/stable` release executable)
+## Ready for live maintainer launch (`fix/security-and-data-integrity` release executable)
 
 | Item | Value |
 |---|---|
-| Executable | `/home/chandan/Desktop/whatsappRust/target/release/whatsappRust` (rebuilt cleanly after all Phase 25 changes) |
-| Version / revision | `whatsappRust 0.22.1` (branch `integration/stable`) |
+| Executable | `target/release/whatsappRust` (rebuilt cleanly after all Phase 26A changes) |
+| Version / revision | `whatsappRust 0.22.1` (branch `fix/security-and-data-integrity`) |
 | Previous instance status | No live `whatsappRust` process active during validation |
 | Profile root | `~/.local/share/whatsappRust-test-profile/default/` (existing session & archive preserved untouched) |
 | Config / state / cache / runtime | `…/default/{config,data,state,cache,runtime}/whatsapprust` (accounts under `…/state/whatsapprust/accounts/1/`) |
@@ -22,7 +22,6 @@ No account was accessed, queried, or linked by the agent. Daily profiles remain 
 ## How to launch and monitor during manual testing
 
 ```sh
-cd /home/chandan/Desktop/whatsappRust
 scripts/run-test-profile.sh
 ```
 
@@ -86,6 +85,7 @@ REPRODUCED → FIXED (commit) → VERIFIED-BY-MAINTAINER.
 | 24C-1 | Large file upload fails late with raw HTTP `413` `BAD_FILE_SIZE` JSON | FIXED (`0f9a021`, Phase 24C; `ATTACHMENT_SIZE_VALIDATION_REPORT.md`) — centralized `180 MB` (`180,000,000` B) cap + preserved `16 MiB` inline GIF limit, early metadata & bounded read checks across picker/drop/clipboard/backend, non-retryable `413`/`BAD_FILE_SIZE` classification hiding `Retry` without leaking raw JSON; **PENDING** maintainer live verify |
 | 24D-1 | Ambiguous attachment menu labels & MP4 video attachment preview shows generic document icon; View Once missing for videos | FIXED (`a14ef99`, Phase 24D; `MEDIA_ATTACHMENTS_VIEW_ONCE_REPORT.md`) — menu split to `Document` / `Photos & videos` / `Camera` / `Location` / `Poll`, header/container content sniffing (`sniff_media_file` / `sniff_media_bytes`), streaming MP4 poster (`poster_from_file`) + Play/Pause preview + `Send as document` switch, native photo & video `View Once` wire/archive/privacy cleanup; **PENDING** maintainer live verify |
 | 25-1 | Clicking `Return to the call` in active-call banner fails to restore call screen | FIXED (`43dbb79`, Phase 25) — clickable active-call banner strip (`call-strip-banner`) + pill `Return to the call` with clean narrow truncation, comfortable bottom-margin clearance above resize edge, foreground `zapfast-call-surface` layer raise (`move_to_top`), and transient popup dismissal on return; **PENDING** maintainer live verify |
+| 26A-1 | PR #1523 security, cross-account isolation, cancellation, history paging, upstream-sync, test-profile single-instance, opener fallback, and screen-share lifecycle findings | FIXED (`f99b1c9`..`f9d2a7b`, Phase 26A; `SECURITY_AND_DATA_INTEGRITY_REPORT.md` & `UPSTREAM_REVIEW_TRACKER.md`) — offer-bound video upgrade consent (`offer_id`/`call_generation`), `session_generation` media fencing, unified `provisional_cancellations`, logout provisional cleanup, conversation-generation + cursor-key history paging, upstream-sync `--git-common-dir`/dirty-worktree guards, isolated profiles skipping legacy TCP port `47120`, off-UI-thread launcher fallback before video handover, retained portal D-Bus connection + async teardown + revoke/drain before stop signaling |
 
 ## Consolidated Live Verification Checklist (Phases 23–25)
 
@@ -112,13 +112,17 @@ Full audits: `docs/validation/FINAL_RESOURCE_AND_UI_REPORT.md`, `docs/validation
 
 ## Notes for the maintainer
 
-- The test profile is disposable: deleting
-  `~/.local/share/whatsappRust-test-profile/` afterwards removes
-  the test account, its archive and its keyring credential
-  (keyring entry: service `io.github.chandan0000001.whatsappRust`,
-  credential = hash of the test state folder — disjoint from any
-  daily profile). The script itself never deletes anything.
-- To launch the consolidated `integration/stable` release build on the preserved session:
+- The test profile folder is separate from any daily profile: deleting
+  `~/.local/share/whatsappRust-test-profile/` removes the local test
+  account config, state and archive, while the shared login keyring entry
+  (`service = io.github.chandan0000001.whatsappRust`, `credential =` hash of the
+  test state folder) stays in the keyring unless removed manually via your
+  keyring manager (`secret-tool` / KWallet). The script itself never deletes
+  anything.
+- To launch the consolidated release build on the preserved test session from
+  the repository root:
   `scripts/run-test-profile.sh`.
-- If quitting from terminal while running:
-  `whatsappRust quit` or `kill <PID>` (graceful SIGTERM; archive batches commit on shutdown).
+- If quitting an isolated test instance from terminal while running, target its
+  profile runtime directory (so commands do not touch any daily instance) or
+  quit from the test window UI:
+  `XDG_RUNTIME_DIR=~/.local/share/whatsappRust-test-profile/default/runtime target/release/whatsappRust quit` or `kill <PID>`.
