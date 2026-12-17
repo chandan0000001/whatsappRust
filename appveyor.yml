@@ -17,14 +17,23 @@ image: Visual Studio 2022
 install:
   # The image's stock perl is incomplete: the vendored OpenSSL build
   # dies with "Can't locate Locale/Maketex/Simple.pm" (run 1.0.6).
-  # Strawberry Perl ships the full module set OpenSSL needs. CMake
-  # is installed too because the opus build script shells out to it
-  # and the image PATH entry is not guaranteed.
+  # Chocolatey's strawberryperl MSI then failed with exit 1603
+  # (run 1.0.11), so use Strawberry Perl's official portable zip
+  # instead (strawberryperl.com/releases.json, 64-bit portable
+  # 5.40.5.1): unzip anywhere, no installer involved. CMake comes
+  # from Chocolatey (that part worked) because the opus build
+  # script shells out to it.
   - ps: |
-      choco install -y strawberryperl cmake
+      choco install -y cmake
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      Write-Host "STEP0a cmake installed, downloading Strawberry Perl portable"
+      Invoke-WebRequest -Uri https://github.com/StrawberryPerl/Perl-Dist-Strawberry/releases/download/SP_54051_64bit/strawberry-perl-5.40.5.1-64bit-portable.zip -OutFile strawberry-perl.zip
+      if (-not (Test-Path strawberry-perl.zip)) { Write-Host "Strawberry Perl download failed"; exit 1 }
+      Expand-Archive -Path strawberry-perl.zip -DestinationPath C:\Strawberry -Force
       $env:Path = "C:\Strawberry\perl\bin;C:\Strawberry\c\bin;" + $env:Path
       perl -e 'print qq(perl $^V\n)'
+      perl -MLocale::Maketext::Simple -e 'print qq(Locale::Maketext::Simple OK\n)'
+      if ($LASTEXITCODE -ne 0) { Write-Host "Locale::Maketext::Simple still missing"; exit $LASTEXITCODE }
       cmake --version | Select-Object -First 1
       Write-Host "STEP0 perl and cmake ready"
   - ps: |
