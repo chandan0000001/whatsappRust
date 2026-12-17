@@ -91,7 +91,7 @@ pub(crate) struct ConvertedGif {
 pub(crate) enum LocalGifError {
     Io(String),
     NotGif,
-    FileTooLarge,
+    FileTooLarge(u64),
     DimensionsTooLarge,
     TooManyFrames,
     DurationTooLong,
@@ -159,7 +159,7 @@ pub(crate) async fn convert_file_to_mp4(
     // concurrency weight reflects the actual canvas size.
     let meta = std::fs::metadata(path).map_err(|error| LocalGifError::Io(error.to_string()))?;
     if meta.len() > MAX_INPUT_BYTES {
-        return Err(LocalGifError::FileTooLarge);
+        return Err(LocalGifError::FileTooLarge(meta.len()));
     }
     let (src_w, src_h) = {
         let file = File::open(path).map_err(|error| LocalGifError::Io(error.to_string()))?;
@@ -189,7 +189,7 @@ pub(crate) async fn convert_bytes_to_mp4_admitted(
         return Err(LocalGifError::Cancelled);
     }
     if bytes.len() as u64 > MAX_INPUT_BYTES {
-        return Err(LocalGifError::FileTooLarge);
+        return Err(LocalGifError::FileTooLarge(bytes.len() as u64));
     }
     let (src_w, src_h) = {
         let mut cursor = Cursor::new(bytes.as_slice());
@@ -216,7 +216,7 @@ fn convert_file_blocking(
     }
     let meta = std::fs::metadata(path).map_err(|error| LocalGifError::Io(error.to_string()))?;
     if meta.len() > MAX_INPUT_BYTES {
-        return Err(LocalGifError::FileTooLarge);
+        return Err(LocalGifError::FileTooLarge(meta.len()));
     }
     let file = File::open(path).map_err(|error| LocalGifError::Io(error.to_string()))?;
     convert_reader_to_mp4(BufReader::new(file), meta.len(), temp_dir, cancel, deadline)
@@ -230,7 +230,7 @@ pub(crate) fn convert_bytes_to_mp4(
     deadline: Option<Instant>,
 ) -> Result<ConvertedGif, LocalGifError> {
     if bytes.len() as u64 > MAX_INPUT_BYTES {
-        return Err(LocalGifError::FileTooLarge);
+        return Err(LocalGifError::FileTooLarge(bytes.len() as u64));
     }
     convert_reader_to_mp4(
         Cursor::new(bytes),
@@ -259,7 +259,7 @@ fn validate_gif_header<R: Read + Seek>(
         return Err(LocalGifError::NotGif);
     }
     if len > MAX_INPUT_BYTES {
-        return Err(LocalGifError::FileTooLarge);
+        return Err(LocalGifError::FileTooLarge(len));
     }
     let mut header = [0u8; 10];
     reader
@@ -582,7 +582,7 @@ pub(crate) fn convert_reader_to_mp4<R: BufRead + Seek>(
         let delay_ms = if num == 0 {
             100
         } else {
-            (num / den.max(1)).clamp(20, 5000)
+            (num / den.max(1)).max(20)
         };
         if Duration::from_millis(total_ms.saturating_add(u64::from(delay_ms))) > MAX_DURATION {
             return Err(LocalGifError::DurationTooLong);
@@ -645,6 +645,7 @@ pub(crate) fn convert_reader_to_mp4<R: BufRead + Seek>(
     if frame_count == 0 || !track_added {
         return Err(LocalGifError::Decode("GIF contains no frames".to_owned()));
     }
+    check_active(cancel, deadline)?;
 
     mp4.write_end()
         .map_err(|error| LocalGifError::Encode(error.to_string()))?;
@@ -658,8 +659,10 @@ pub(crate) fn convert_reader_to_mp4<R: BufRead + Seek>(
     if temp_peak_bytes > MAX_OUTPUT_BYTES {
         return Err(LocalGifError::OutputTooLarge);
     }
+    check_active(cancel, deadline)?;
     let mp4_bytes =
         std::fs::read(&temp_path).map_err(|error| LocalGifError::Io(error.to_string()))?;
+    check_active(cancel, deadline)?;
     drop(temp_file);
 
     Ok(ConvertedGif {
@@ -837,6 +840,18 @@ mod tests {
             convert_bytes_to_mp4(&too_long, temp_dir.path(), &cancel, None).unwrap_err(),
             LocalGifError::DurationTooLong
         );
+
+        // Delays > 5000ms are preserved (not capped at 5s), so 4x10s rejects (>30s)
+        // and 2x10s preserves 20s duration.
+        let forty_sec = make_synthetic_gif(32, 32, &[10_000; 4], false);
+        assert_eq!(
+            convert_bytes_to_mp4(&forty_sec, temp_dir.path(), &cancel, None).unwrap_err(),
+            LocalGifError::DurationTooLong
+        );
+        let twenty_sec = make_synthetic_gif(32, 32, &[10_000; 2], false);
+        let converted_twenty =
+            convert_bytes_to_mp4(&twenty_sec, temp_dir.path(), &cancel, None).unwrap();
+        assert_eq!(converted_twenty.duration_seconds, 20);
 
         // No leftover temp files after errors.
         assert_eq!(std::fs::read_dir(temp_dir.path()).unwrap().count(), 0);

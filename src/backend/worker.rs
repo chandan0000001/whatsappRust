@@ -8780,9 +8780,16 @@ impl Worker {
                             );
                     }
                     let paths = dialog.pick_files().unwrap_or_default();
-                    let _ = commands.send(Command::Picked {
+                    let items = paths
+                        .into_iter()
+                        .map(|path| {
+                            let sniffed = crate::upload_limits::sniff_media_file(&path);
+                            (path, sniffed)
+                        })
+                        .collect();
+                    let _ = commands.send(Command::PickedClassified {
                         chat,
-                        paths,
+                        items,
                         documents,
                     });
                 });
@@ -8812,6 +8819,15 @@ impl Worker {
             } => self.emit(Event::Picked {
                 chat,
                 paths,
+                documents,
+            }),
+            Command::PickedClassified {
+                chat,
+                items,
+                documents,
+            } => self.emit(Event::PickedClassified {
+                chat,
+                items,
                 documents,
             }),
             Command::SendFiles {
@@ -16137,18 +16153,21 @@ impl UploadTaskError {
         error: &super::local_gif::LocalGifError,
     ) -> Self {
         match error {
-            super::local_gif::LocalGifError::FileTooLarge
-            | super::local_gif::LocalGifError::OutputTooLarge => {
-                let actual_bytes = std::fs::metadata(path)
-                    .map_or(super::local_gif::MAX_INPUT_BYTES + 1, |m| m.len());
+            super::local_gif::LocalGifError::FileTooLarge(actual_bytes) => {
                 Self(crate::upload_limits::UploadFailure::LocalTooLarge(
                     crate::upload_limits::UploadLimitRejection {
                         limit: crate::upload_limits::UploadLimit::InlineGif,
                         file_name: crate::upload_limits::safe_file_name(path),
-                        actual_bytes,
+                        actual_bytes: *actual_bytes,
                         max_bytes: crate::upload_limits::UploadLimit::InlineGif.max_bytes(),
                     },
                 ))
+            }
+            super::local_gif::LocalGifError::OutputTooLarge => {
+                Self(crate::upload_limits::UploadFailure::Other {
+                    message: local_gif_error_text(locale, error),
+                    retryable: false,
+                })
             }
             other => Self(crate::upload_limits::UploadFailure::Other {
                 message: local_gif_error_text(locale, other),
@@ -16360,7 +16379,7 @@ fn local_gif_error_text(
         super::local_gif::LocalGifError::NotGif => {
             crate::i18n::gettext(locale, "File is not a valid GIF image.").into_owned()
         }
-        super::local_gif::LocalGifError::FileTooLarge => crate::i18n::gettext(
+        super::local_gif::LocalGifError::FileTooLarge(_) => crate::i18n::gettext(
             locale,
             "GIF exceeds the 16 MiB inline limit; send it as a document instead.",
         )
@@ -32922,5 +32941,38 @@ mod extended_poll_tests {
         let mut message = wa::Message::default();
         message.poll_creation_message_v5 = MessageField::some(poll());
         assert!(matches!(classify(&message), Some(Content::Poll { .. })));
+    }
+}
+
+#[cfg(test)]
+mod local_gif_upload_error_tests {
+    use super::*;
+
+    #[test]
+    fn output_too_large_is_non_retryable_and_distinct_from_input_too_large() {
+        let output_err = UploadTaskError::from_local_gif(
+            crate::i18n::Locale::English,
+            Path::new("tiny.gif"),
+            &super::super::local_gif::LocalGifError::OutputTooLarge,
+        );
+        assert!(
+            matches!(output_err.0, crate::upload_limits::UploadFailure::Other { retryable: false, .. }),
+            "expected non-retryable Other failure, got {:?}",
+            output_err.0
+        );
+        let (msg, retryable) = output_err.into_localized(crate::i18n::Locale::English);
+        assert!(!retryable);
+        assert!(msg.contains("Converted GIF"));
+
+        let input_err = UploadTaskError::from_local_gif(
+            crate::i18n::Locale::English,
+            Path::new("nonexistent-big.gif"),
+            &super::super::local_gif::LocalGifError::FileTooLarge(20_000_000),
+        );
+        assert!(matches!(
+            input_err.0,
+            crate::upload_limits::UploadFailure::LocalTooLarge(ref rejection)
+                if rejection.actual_bytes == 20_000_000
+        ));
     }
 }

@@ -701,6 +701,12 @@ enum ExternalOpenOutcome {
     },
 }
 
+struct MediaInspectOutcome {
+    id: AttachmentId,
+    path: PathBuf,
+    sniffed: Option<crate::upload_limits::SniffedMedia>,
+}
+
 pub struct App {
     pub dirs: AppDirs,
     pub settings: Settings,
@@ -1073,6 +1079,8 @@ pub struct App {
     pub actions: Vec<Action>,
     external_opens_tx: async_channel::Sender<ExternalOpenOutcome>,
     external_opens_rx: async_channel::Receiver<ExternalOpenOutcome>,
+    media_inspects_tx: async_channel::Sender<MediaInspectOutcome>,
+    media_inspects_rx: async_channel::Receiver<MediaInspectOutcome>,
     /// Invalidates editor history when a composer closes and reopens before
     /// another frame, including a new session reusing the same account id.
     composer_undo_epoch: u64,
@@ -1391,20 +1399,65 @@ pub struct Staged {
     pub item: Pending,
     /// Bounded pixels retained so a replacement window can upload them again.
     pub preview: Option<std::sync::Arc<egui::ColorImage>>,
+    /// Cached off-thread content sniffing (`None` while pending, `Some(result)` once checked).
+    pub sniffed: Option<Option<crate::upload_limits::SniffedMedia>>,
+}
+
+impl Staged {
+    fn detected_gif(&self) -> bool {
+        let Pending::File(path) = &self.item else {
+            return false;
+        };
+        match &self.sniffed {
+            Some(Some(sniffed)) => matches!(sniffed, crate::upload_limits::SniffedMedia::Gif),
+            Some(None) => crate::backend::local_gif::is_gif_path(path),
+            None => crate::upload_limits::sniff_media_file(path).map_or_else(
+                || crate::backend::local_gif::is_gif_path(path),
+                |s| matches!(s, crate::upload_limits::SniffedMedia::Gif),
+            ),
+        }
+    }
+
+    fn detected_static_picture(&self) -> bool {
+        let Pending::File(path) = &self.item else {
+            return false;
+        };
+        match &self.sniffed {
+            Some(Some(sniffed)) => {
+                matches!(sniffed, crate::upload_limits::SniffedMedia::Image { .. })
+            }
+            Some(None) => {
+                Pending::is_picture_file(path) && !crate::backend::local_gif::is_gif_path(path)
+            }
+            None => false,
+        }
+    }
 }
 
 impl App {
     /// Stages an attachment and answers with the identity the backend names
     /// when it is done with it.
     pub fn stage(&mut self, item: Pending) -> AttachmentId {
-        let staged = self.prepare_staged(item);
+        self.stage_with_inspection(item, None)
+    }
+
+    fn stage_with_inspection(
+        &mut self,
+        item: Pending,
+        pre_sniffed: Option<Option<crate::upload_limits::SniffedMedia>>,
+    ) -> AttachmentId {
+        let staged = self.prepare_staged(item, pre_sniffed);
         let id = staged.id;
         self.pending.push(staged);
         id
     }
 
     /// Give a new attachment its identity and queue any expensive preview work.
-    fn prepare_staged(&mut self, item: Pending) -> Staged {
+    fn prepare_staged(
+        &mut self,
+        item: Pending,
+        pre_sniffed: Option<Option<crate::upload_limits::SniffedMedia>>,
+    ) -> Staged {
         let id = self.next_attachment_id();
         if let Pending::Picture {
             width,
@@ -1422,10 +1475,20 @@ impl App {
                 rgba: std::sync::Arc::clone(rgba),
             });
         }
+        let sniffed = match pre_sniffed {
+            Some(known) => Some(known),
+            None => match &item {
+                Pending::File(path) | Pending::Document(path) if cfg!(test) => {
+                    Some(crate::upload_limits::sniff_media_file(path))
+                }
+                _ => None,
+            },
+        };
         Staged {
             id,
             item,
             preview: None,
+            sniffed,
         }
     }
 
@@ -1441,8 +1504,17 @@ impl App {
             }]
         ) || matches!(
             self.pending.as_slice(),
-            [Staged { item: Pending::File(path), .. }]
-                if Pending::is_view_once_media_file(path)
+            [Staged {
+                item: Pending::File(path),
+                sniffed,
+                ..
+            }] if match sniffed {
+                Some(Some(s)) => s.supports_view_once(),
+                Some(None) => {
+                    Pending::is_view_once_photo_ext(path) || Pending::is_video_ext(path)
+                }
+                None => false,
+            }
         )
     }
 
@@ -1517,11 +1589,30 @@ impl Pending {
             .is_some_and(|mime| mime == "video/mp4")
     }
 
-    /// Whether this file can be decoded and sent as a WhatsApp view-once photo.
-    pub fn is_view_once_photo_file(path: &std::path::Path) -> bool {
+    fn is_view_once_photo_ext(path: &std::path::Path) -> bool {
         mime_guess2::from_path(path)
             .first_raw()
             .is_some_and(|mime| matches!(mime, "image/jpeg" | "image/png" | "image/webp"))
+    }
+
+    fn is_video_ext(path: &std::path::Path) -> bool {
+        mime_guess2::from_path(path)
+            .first_raw()
+            .is_some_and(|mime| mime == "video/mp4")
+    }
+
+    /// Whether this file can be decoded and sent as a WhatsApp view-once photo.
+    pub fn is_view_once_photo_file(path: &std::path::Path) -> bool {
+        if let Some(sniffed) = crate::upload_limits::sniff_media_file(path) {
+            return matches!(
+                sniffed,
+                crate::upload_limits::SniffedMedia::Image {
+                    view_once_supported: true,
+                    ..
+                }
+            );
+        }
+        Self::is_view_once_photo_ext(path)
     }
 
     /// Whether this file can be sent with WhatsApp's view-once restriction
@@ -1916,6 +2007,7 @@ impl App {
         let app_lock = crate::app_lock::AppLock::new(settings.app_lock_hash.is_some());
         let tray_lockable = settings.app_lock_hash.is_some();
         let (external_opens_tx, external_opens_rx) = async_channel::unbounded();
+        let (media_inspects_tx, media_inspects_rx) = async_channel::unbounded();
         let mut app = Self {
             dirs,
             settings,
@@ -2095,6 +2187,8 @@ impl App {
             actions: Vec::new(),
             external_opens_tx,
             external_opens_rx,
+            media_inspects_tx,
+            media_inspects_rx,
             composer_undo_epoch: 0,
             prefilled: None,
             deferred_account_actions: Vec::new(),
@@ -5237,6 +5331,19 @@ impl App {
                     }
                 }
             }
+            Event::PickedClassified {
+                chat,
+                items,
+                documents,
+            } => {
+                if live && self.open_chat.as_deref() == Some(chat.as_str()) {
+                    if documents {
+                        self.stage_classified_documents(items);
+                    } else {
+                        self.stage_classified_media(items);
+                    }
+                }
+            }
             Event::LocalGifPicked { chat, path } => {
                 if live && self.open_chat.as_deref() == Some(chat.as_str()) {
                     self.actions.push(Action::SendLocalGif { chat, path });
@@ -7428,7 +7535,7 @@ impl App {
             // the attachment rather than handing out a new one later.
             let staged: Vec<Staged> = pending
                 .into_iter()
-                .map(|item| self.prepare_staged(item))
+                .map(|item| self.prepare_staged(item, None))
                 .collect();
             let draft = self.attachment_drafts.entry(chat.to_owned()).or_default();
             draft.pending.extend(staged);
@@ -8384,23 +8491,21 @@ impl App {
         }
         enum Run<'a> {
             Other,
-            Files(Vec<&'a std::path::Path>),
+            Files(Vec<&'a Staged>),
         }
         let mut runs: Vec<Run<'_>> = Vec::new();
         for staged in pending {
             match &staged.item {
                 Pending::Picture { .. } | Pending::Document(_) => runs.push(Run::Other),
-                Pending::File(path) => match runs.last_mut() {
-                    Some(Run::Files(paths)) => paths.push(path.as_path()),
-                    _ => runs.push(Run::Files(vec![path.as_path()])),
+                Pending::File(_) => match runs.last_mut() {
+                    Some(Run::Files(group)) => group.push(staged),
+                    _ => runs.push(Run::Files(vec![staged])),
                 },
             }
         }
         runs.into_iter()
             .filter(|run| match run {
-                Run::Files(paths) => {
-                    paths.len() == 1 && crate::backend::local_gif::is_gif_path(paths[0])
-                }
+                Run::Files(group) => group.len() == 1 && group[0].detected_gif(),
                 Run::Other => false,
             })
             .count()
@@ -9061,18 +9166,32 @@ impl App {
 
     /// Adds files picked via "Photos & videos", verifying actual media content.
     fn stage_picked_media(&mut self, paths: Vec<PathBuf>) {
+        let items = paths
+            .into_iter()
+            .map(|path| {
+                let sniffed = crate::upload_limits::sniff_media_file(&path);
+                (path, sniffed)
+            })
+            .collect();
+        self.stage_classified_media(items);
+    }
+
+    fn stage_classified_media(
+        &mut self,
+        items: Vec<(PathBuf, Option<crate::upload_limits::SniffedMedia>)>,
+    ) {
         if self.open_chat.is_none() {
             self.toast_error(crate::i18n::gettext(self.locale, "Open a chat first"));
             return;
         }
-        let mut valid = Vec::with_capacity(paths.len());
+        let mut valid = Vec::with_capacity(items.len());
         let mut errors = Vec::new();
-        for path in paths {
-            match crate::upload_limits::sniff_media_file(&path) {
-                Some(sniffed) if sniffed.is_photo_or_video() => valid.push(path),
-                Some(sniffed) => {
+        for (path, sniffed) in items {
+            match sniffed {
+                Some(ref s) if s.is_photo_or_video() => valid.push((path, sniffed)),
+                Some(s) => {
                     let name = path.file_name().and_then(|n| n.to_str());
-                    let reason = match sniffed {
+                    let reason = match s {
                         crate::upload_limits::SniffedMedia::InvalidMedia(reason) => reason,
                         _ => crate::upload_limits::MediaRejectionReason::UnsupportedFormat,
                     };
@@ -9082,15 +9201,30 @@ impl App {
                         reason,
                     ));
                 }
-                None => valid.push(path),
+                None => valid.push((path, None)),
             }
         }
         if !valid.is_empty() {
-            self.stage_files(valid);
+            self.stage_all_classified(
+                valid
+                    .into_iter()
+                    .map(|(path, sniffed)| (Pending::File(path), Some(sniffed))),
+            );
         }
         if !errors.is_empty() {
             self.toast_error(errors.join("\n"));
         }
+    }
+
+    fn stage_classified_documents(
+        &mut self,
+        items: Vec<(PathBuf, Option<crate::upload_limits::SniffedMedia>)>,
+    ) {
+        self.stage_all_classified(
+            items
+                .into_iter()
+                .map(|(path, sniffed)| (Pending::Document(path), Some(sniffed))),
+        );
     }
 
     /// Releases preview textures, metadata, and any active preview player for a staged item.
@@ -9105,6 +9239,7 @@ impl App {
         let key = crate::ui::attachment_preview::staged_video_key(id);
         if self.video.message() == Some(key.as_str()) {
             self.video.stop();
+            self.video_chat = None;
         }
         if forget_image_cache && let Some(path) = path {
             crate::image_cache::forget(ctx, &crate::util::image_uri(path));
@@ -9117,13 +9252,20 @@ impl App {
     }
 
     fn stage_all(&mut self, items: impl IntoIterator<Item = Pending>) {
+        self.stage_all_classified(items.into_iter().map(|item| (item, None)));
+    }
+
+    fn stage_all_classified(
+        &mut self,
+        items: impl IntoIterator<Item = (Pending, Option<Option<crate::upload_limits::SniffedMedia>>)>,
+    ) {
         if self.open_chat.is_none() {
             self.toast_error(crate::i18n::gettext(self.locale, "Open a chat first"));
             return;
         }
         let mut rejections = Vec::new();
         let mut staged_any = false;
-        for item in items {
+        for (item, pre_sniffed) in items {
             let check = match &item {
                 Pending::Picture { .. } => Ok(None),
                 Pending::File(path) => crate::upload_limits::validate_existing_file(path, false),
@@ -9131,7 +9273,7 @@ impl App {
             };
             match check {
                 Ok(_) => {
-                    self.stage(item);
+                    self.stage_with_inspection(item, pre_sniffed);
                     staged_any = true;
                 }
                 Err(rejection) => rejections.push(rejection),
@@ -9145,6 +9287,51 @@ impl App {
                 self.locale,
                 &rejections,
             ));
+        }
+    }
+
+    fn queue_media_inspections(&self, ctx: &egui::Context) {
+        for staged in &self.pending {
+            if staged.sniffed.is_some() {
+                continue;
+            }
+            let (Pending::File(path) | Pending::Document(path)) = &staged.item else {
+                continue;
+            };
+            let id = staged.id;
+            let path = path.clone();
+            let tx = self.media_inspects_tx.clone();
+            let repaint = ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("whatsapprust-stage-sniff".into())
+                .spawn(move || {
+                    let sniffed = crate::upload_limits::sniff_media_file(&path);
+                    let _ = tx.send_blocking(MediaInspectOutcome { id, path, sniffed });
+                    repaint.request_repaint();
+                });
+        }
+    }
+
+    fn drain_media_inspections(&mut self) {
+        while let Ok(outcome) = self.media_inspects_rx.try_recv() {
+            if let Some(staged) = self
+                .pending
+                .iter_mut()
+                .find(|s| s.id == outcome.id && matches!(&s.item, Pending::File(p) | Pending::Document(p) if *p == outcome.path))
+            {
+                staged.sniffed = Some(outcome.sniffed);
+                continue;
+            }
+            for account in &mut self.accounts {
+                for draft in account.attachment_drafts.values_mut() {
+                    if let Some(staged) = draft.pending.iter_mut().find(|s| {
+                        s.id == outcome.id
+                            && matches!(&s.item, Pending::File(p) | Pending::Document(p) if *p == outcome.path)
+                    }) {
+                        staged.sniffed = Some(outcome.sniffed.clone());
+                    }
+                }
+            }
         }
     }
 
@@ -9268,10 +9455,12 @@ impl App {
             Files {
                 documents: bool,
                 paths: Vec<PathBuf>,
+                gif_solo: Vec<bool>,
             },
         }
         let mut sends: Vec<Send> = Vec::new();
         for staged in std::mem::take(&mut self.pending) {
+            let is_gif = staged.detected_gif();
             let (documents, path) = match staged.item {
                 Pending::Picture {
                     width,
@@ -9293,10 +9482,15 @@ impl App {
                 Some(Send::Files {
                     documents: kind,
                     paths,
-                }) if *kind == documents => paths.push(path),
+                    gif_solo,
+                }) if *kind == documents => {
+                    paths.push(path);
+                    gif_solo.push(is_gif);
+                }
                 _ => sends.push(Send::Files {
                     documents,
                     paths: vec![path],
+                    gif_solo: vec![is_gif],
                 }),
             }
         }
@@ -9320,11 +9514,15 @@ impl App {
                     mentions,
                     quoting,
                 }),
-                Send::Files { documents, paths } => {
+                Send::Files {
+                    documents,
+                    paths,
+                    gif_solo,
+                } => {
                     if !documents
                         && !view_once
                         && paths.len() == 1
-                        && crate::backend::local_gif::is_gif_path(&paths[0])
+                        && gif_solo.first().copied().unwrap_or(false)
                     {
                         let path = paths.into_iter().next().expect("1 path");
                         self.queue_provisional_local_gif(chat, path, caption, mentions, quoting);
@@ -9736,6 +9934,7 @@ impl App {
 
     fn apply_actions(&mut self, ctx: &egui::Context) {
         self.drain_external_opens();
+        self.drain_media_inspections();
         let deferred = std::mem::take(&mut self.deferred_account_actions);
         for (id, action) in deferred {
             let Some(index) = self.accounts.iter().position(|account| account.id == id) else {
@@ -11140,6 +11339,7 @@ impl App {
             }
             Action::SendFiles(paths) => {
                 self.stage_files(paths);
+                self.queue_media_inspections(ctx);
                 if !self.pending.is_empty() {
                     ctx.memory_mut(|memory| {
                         memory.request_focus(egui::Id::unique("composer-text"))
@@ -11165,9 +11365,14 @@ impl App {
                     .collect();
                 let view_once = self.pending_view_once;
                 self.send_pending(account, chat, caption, mentions);
-                if self.pending.is_empty() && !staged_before.is_empty() {
-                    for (id, path) in staged_before {
-                        self.forget_staged_item_preview(ctx, id, path.as_deref(), view_once);
+                for (id, path) in staged_before {
+                    if self.staged_at(id).is_none() {
+                        self.forget_staged_item_preview(
+                            ctx,
+                            id,
+                            path.as_deref(),
+                            view_once && self.pending.is_empty(),
+                        );
                     }
                 }
             }
@@ -11206,7 +11411,9 @@ impl App {
                 }
             }
             Action::ToggleStagedVideo { id, path } => {
-                if self.staged_at(id).is_some() {
+                if self.staged_at(id).is_some()
+                    && let Some(chat) = self.open_chat.clone()
+                {
                     let key = crate::ui::attachment_preview::staged_video_key(id);
                     self.player.stop();
                     self.voice_chat = None;
@@ -11214,6 +11421,8 @@ impl App {
                     self.cancel_sticker_sound();
                     self.video.set_expanded(true);
                     self.video.toggle(&key, &path);
+                    self.video_chat = Some(chat);
+                    self.video_status = None;
                 }
             }
             Action::EditPicture(target) => {
@@ -11241,6 +11450,9 @@ impl App {
                     },
                     None => None,
                 };
+                let can_edit_file = self
+                    .staged_at(target)
+                    .is_some_and(|at| self.pending[at].detected_static_picture());
                 if let Some((width, height, rgba)) = pasted {
                     self.picture_edit = Some(crate::model::PictureEdit::new(
                         target,
@@ -11261,9 +11473,7 @@ impl App {
                             crop: origin.crop,
                             turns: origin.turns,
                         });
-                    } else if Pending::is_picture_file(&path)
-                        && !crate::backend::local_gif::is_gif_path(&path)
-                    {
+                    } else if can_edit_file {
                         // Its size has to be read before the cropper can open
                         // on it, and only this answer may open it.
                         self.picture_inspecting = Some(target);
@@ -15064,7 +15274,10 @@ impl App {
     /// remain deferred until the frame ends.
     fn stage_clipboard(&mut self, ctx: &egui::Context, contents: ClipboardPaste) {
         match contents {
-            ClipboardPaste::Files(paths) => self.stage_files(paths),
+            ClipboardPaste::Files(paths) => {
+                self.stage_files(paths);
+                self.queue_media_inspections(ctx);
+            }
             ClipboardPaste::Image {
                 width,
                 height,
@@ -17294,6 +17507,7 @@ mod tests {
                 texture: None,
             },
             preview: None,
+            sniffed: None,
         }];
         assert_eq!(app.draft_preview(chat).as_deref(), Some("Image"));
         app.open_chat(chat.into());
@@ -27310,6 +27524,7 @@ mod tests {
             id: 1,
             item: Pending::File("a.png".into()),
             preview: None,
+            sniffed: None,
         });
         rest_on(&mut app, "hi https://ex.com/a", 0.0);
         assert!(preview_fetches(&mut commands).is_empty());
@@ -27331,6 +27546,7 @@ mod tests {
             id: 1,
             item: Pending::File("a.png".into()),
             preview: None,
+            sniffed: None,
         });
         app.watch_link_preview(1.0);
         app.watch_link_preview(1.6);
@@ -27933,7 +28149,8 @@ mod tests {
         assert!(!app.pending_view_once);
         assert!(app.pending_supports_view_once());
 
-        // Toggle View Once on, start preview playback, then send via Action::SendPending.
+        // Toggle View Once on, start preview playback, advance a video tick
+        // frame, then send via Action::SendPending.
         app.apply(Action::SetPendingViewOnce(true), &ctx);
         app.apply(
             Action::ToggleStagedVideo {
@@ -27942,6 +28159,7 @@ mod tests {
             },
             &ctx,
         );
+        app.tick_video(&ctx);
         assert_eq!(
             app.video.message(),
             Some(crate::ui::attachment_preview::staged_video_key(staged_id).as_str())
@@ -27989,6 +28207,97 @@ mod tests {
             &ctx,
         );
         assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn staged_media_mixed_strip_video_tick_and_content_routing() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::headless(AppDirs::under(root.path()), Settings::default()).0;
+        let chat = "fixture@s.whatsapp.net";
+        app.chats.push(Chat::new(chat.into(), "Fixture".into()));
+        app.open_chat(chat.into());
+        let ctx = egui::Context::default();
+
+        let mp4 = root.path().join("sample.mp4");
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/video/sample.mp4"
+            ),
+            &mp4,
+        )
+        .unwrap();
+        let valid_png = root.path().join("valid.png");
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 200, 0, 255]));
+        img.save(&valid_png).unwrap();
+        let big_mp4 = root.path().join("grew.mp4");
+        std::fs::copy(&mp4, &big_mp4).unwrap();
+        app.stage_files(vec![valid_png.clone(), big_mp4.clone()]);
+        let big_id = app.pending[1].id;
+        app.apply(
+            Action::ToggleStagedVideo {
+                id: big_id,
+                path: big_mp4.clone(),
+            },
+            &ctx,
+        );
+        app.tick_video(&ctx);
+        assert_eq!(
+            app.video.message(),
+            Some(crate::ui::attachment_preview::staged_video_key(big_id).as_str())
+        );
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&big_mp4)
+            .unwrap()
+            .set_len(crate::upload_limits::MAX_ATTACHMENT_BYTES + 1)
+            .unwrap();
+        app.apply(
+            Action::SendPending {
+                account: app.account().id.clone(),
+                chat: chat.into(),
+                caption: String::new(),
+                mentions: Vec::new(),
+            },
+            &ctx,
+        );
+        assert_eq!(app.pending.len(), 1);
+        assert!(
+            app.video.message().is_none(),
+            "removed video must stop playing"
+        );
+
+        // Content-based routing: PNG saved as `.gif` goes through SendFiles,
+        // while GIF saved as `.jpg` is refused by EditPicture.
+        app.apply(Action::ClearPending, &ctx);
+        let misnamed_png = root.path().join("photo.gif");
+        img.save_with_format(&misnamed_png, image::ImageFormat::Png)
+            .unwrap();
+        app.stage_files(vec![misnamed_png.clone()]);
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        app.apply(
+            Action::SendPending {
+                account: app.account().id.clone(),
+                chat: chat.into(),
+                caption: String::new(),
+                mentions: Vec::new(),
+            },
+            &ctx,
+        );
+        assert!(
+            std::iter::from_fn(|| commands.try_recv().ok()).any(|c| matches!(
+                c,
+                Command::SendFiles { paths, documents: false, .. } if paths.as_slice() == std::slice::from_ref(&misnamed_png)
+            ))
+        );
+
+        let misnamed_gif = root.path().join("photo.jpg");
+        std::fs::write(&misnamed_gif, b"GIF89a\x01\x00\x01\x00\x00\x00\x00;").unwrap();
+        let gif_id = app.stage(Pending::File(misnamed_gif));
+        app.apply(Action::EditPicture(gif_id), &ctx);
+        assert!(app.picture_inspecting.is_none());
+        assert!(app.picture_edit.is_none());
     }
 
     /// Checks that an unsent recording remains scoped to its destination and retains its quote.

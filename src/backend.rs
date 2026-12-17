@@ -1265,6 +1265,12 @@ pub enum Command {
         paths: Vec<PathBuf>,
         documents: bool,
     },
+    /// Internal file-picker result with off-thread content classification.
+    PickedClassified {
+        chat: ChatId,
+        items: Vec<(PathBuf, Option<crate::upload_limits::SniffedMedia>)>,
+        documents: bool,
+    },
     /// Internal uploaded attachment ready for archiving and sending.
     Outbound {
         session_generation: u64,
@@ -1621,6 +1627,12 @@ pub enum Event {
     Picked {
         chat: ChatId,
         paths: Vec<PathBuf>,
+        documents: bool,
+    },
+    /// Files selected for the composer alongside off-thread media inspection.
+    PickedClassified {
+        chat: ChatId,
+        items: Vec<(PathBuf, Option<crate::upload_limits::SniffedMedia>)>,
         documents: bool,
     },
     /// Live incoming message, for desktop notification when `notify` and
