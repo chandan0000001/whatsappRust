@@ -1,4 +1,4 @@
-print_zapfast_post_install() {
+print_whatsapprust_post_install() {
   cat <<'EOF2'
 whatsappRust setup:
 
@@ -17,9 +17,9 @@ EOF2
 }
 
 post_install() {
-  print_zapfast_post_install
+  print_whatsapprust_post_install
 }
 
 post_upgrade() {
-  print_zapfast_post_install
+  print_whatsapprust_post_install
 }
