@@ -16,17 +16,24 @@ image: Visual Studio 2022
 
 install:
   - ps: |
+      $ProgressPreference = 'SilentlyContinue'
+      Write-Host "STEP1 downloading rustup-init"
       Invoke-WebRequest -Uri https://win.rustup.rs -OutFile rustup-init.exe
-      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      .\rustup-init.exe -y --default-toolchain none
-      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      if (-not (Test-Path rustup-init.exe)) { Write-Host "rustup-init.exe download failed"; exit 1 }
+      Write-Host "STEP2 running rustup-init for toolchain 1.98.0"
+      .\rustup-init.exe -y --default-toolchain 1.98.0 --profile minimal
+      if ($LASTEXITCODE -ne 0) { Write-Host "rustup-init failed with $LASTEXITCODE"; exit $LASTEXITCODE }
+      Write-Host "STEP3 rustup-init done, adjusting PATH"
       $env:Path = "$env:USERPROFILE\.cargo\bin;" + $env:Path
-      rustup toolchain install
-      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      rustup default 1.98.0
-      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      rustup component add rustfmt clippy
+      if ($LASTEXITCODE -ne 0) { Write-Host "component add failed with $LASTEXITCODE"; exit $LASTEXITCODE }
+      Write-Host "STEP4 components done"
+      rustup show
       rustc --version
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       cargo --version
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      Write-Host "STEP5 toolchain ready"
 
 build_script:
   - ps: |
