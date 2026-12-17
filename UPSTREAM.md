@@ -36,7 +36,7 @@ scripts/upstream-sync.sh preview <ref>   # no-change diffstat/risk report for a 
 scripts/upstream-sync.sh prepare <ref>   # isolated .worktrees/ worktree on sync/upstream-<sha>
 scripts/upstream-sync.sh validate        # cargo fmt/clippy/test inside the worktree
 scripts/upstream-sync.sh report          # markdown report (default upstream-sync-report.md)
-scripts/upstream-sync.sh abort           # remove prepared worktree + sync branch
+scripts/upstream-sync.sh abort [--discard] # remove prepared worktree + sync branch
 scripts/upstream-sync.sh record <commit> # after YOU merged into develop: record integrated commit
 ```
 
@@ -91,7 +91,8 @@ Keep `upstream` pointed read-only (`push = no_push`) at `https://github.com/crmn
    ```
    This creates an isolated `.worktrees/upstream-<sha>` worktree on `sync/upstream-<sha>` without touching `integration/stable`, `main`, or `develop`.
 
-3. **Resolve conflicts while preserving fork-specific changes**:
+- **Resolve conflicts and commit in the prepared worktree**:
+   - Edit conflict resolutions in `.worktrees/upstream-<sha>` and **commit the merge resolution there** (`git -C .worktrees/upstream-<sha> commit`) before validating or merging `sync/upstream-<sha>`.
    - Keep `src/identity.rs`, XDG/keyring isolation (`adopt_previous_names()` no-op), fork attribution, `UPDATES_ENABLED` policy, and packaging IDs intact.
    - Check whether upstream has incorporated any fixes previously carried in whatsappRust (for example active-call navigation, upload limits, or video attachment previews) and drop redundant fork hunks cleanly.
    - Keep `Cargo.toml` and `Cargo.lock` compliant with `.github/scripts/check-dependency-sources.py`.
@@ -103,10 +104,10 @@ Keep `upstream` pointed read-only (`push = no_push`) at `https://github.com/crmn
    python3 .github/scripts/check-review-evidence.py
    cargo build --release --locked
    ```
-   Review the diff (`scripts/upstream-sync.sh report`), merge the validated `sync/*` branch into your working integration branch, then record the integrated upstream commit:
+   Review the committed diff on the `sync/*` branch (`scripts/upstream-sync.sh report`), merge the validated `sync/*` branch (never an uncommitted resolution) into your working integration branch, then record the integrated upstream commit:
    ```sh
    scripts/upstream-sync.sh record <upstream-commit>
-   scripts/upstream-sync.sh abort   # removes only the temporary sync worktree/branch
+   scripts/upstream-sync.sh abort   # removes clean temporary sync worktree/branch (use --discard for dirty edits)
    ```
 
 5. **Contributing general improvements back upstream**:
