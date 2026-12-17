@@ -1399,16 +1399,28 @@ pub struct Staged {
     pub item: Pending,
     /// Bounded pixels retained so a replacement window can upload them again.
     pub preview: Option<std::sync::Arc<egui::ColorImage>>,
-    /// Cached off-thread content sniffing (`None` while pending, `Some(result)` once checked).
-    pub sniffed: Option<Option<crate::upload_limits::SniffedMedia>>,
+    /// Cached off-thread content sniffing (`None` while pending, `Some((path, result))` once checked).
+    pub sniffed: Option<(
+        std::path::PathBuf,
+        Option<crate::upload_limits::SniffedMedia>,
+    )>,
 }
 
 impl Staged {
+    fn sniff_state(
+        &self,
+        path: &std::path::Path,
+    ) -> Option<&Option<crate::upload_limits::SniffedMedia>> {
+        self.sniffed
+            .as_ref()
+            .and_then(|(cached_path, result)| (cached_path == path).then_some(result))
+    }
+
     fn detected_gif(&self) -> bool {
         let Pending::File(path) = &self.item else {
             return false;
         };
-        match &self.sniffed {
+        match self.sniff_state(path) {
             Some(Some(sniffed)) => matches!(sniffed, crate::upload_limits::SniffedMedia::Gif),
             Some(None) => crate::backend::local_gif::is_gif_path(path),
             None => crate::upload_limits::sniff_media_file(path).map_or_else(
@@ -1422,7 +1434,7 @@ impl Staged {
         let Pending::File(path) = &self.item else {
             return false;
         };
-        match &self.sniffed {
+        match self.sniff_state(path) {
             Some(Some(sniffed)) => {
                 matches!(sniffed, crate::upload_limits::SniffedMedia::Image { .. })
             }
@@ -1475,14 +1487,14 @@ impl App {
                 rgba: std::sync::Arc::clone(rgba),
             });
         }
-        let sniffed = match pre_sniffed {
-            Some(known) => Some(known),
-            None => match &item {
-                Pending::File(path) | Pending::Document(path) if cfg!(test) => {
-                    Some(crate::upload_limits::sniff_media_file(path))
-                }
-                _ => None,
-            },
+        let sniffed = match (&item, pre_sniffed) {
+            (Pending::File(path) | Pending::Document(path), Some(known)) => {
+                Some((path.clone(), known))
+            }
+            (Pending::File(path) | Pending::Document(path), None) if cfg!(test) => {
+                Some((path.clone(), crate::upload_limits::sniff_media_file(path)))
+            }
+            _ => None,
         };
         Staged {
             id,
@@ -1504,16 +1516,21 @@ impl App {
             }]
         ) || matches!(
             self.pending.as_slice(),
-            [Staged {
+            [staged @ Staged {
                 item: Pending::File(path),
-                sniffed,
                 ..
-            }] if match sniffed {
+            }] if match staged.sniff_state(path) {
                 Some(Some(s)) => s.supports_view_once(),
                 Some(None) => {
                     Pending::is_view_once_photo_ext(path) || Pending::is_video_ext(path)
                 }
-                None => false,
+                None => {
+                    cfg!(test)
+                        && crate::upload_limits::sniff_media_file(path).map_or_else(
+                            || Pending::is_view_once_photo_ext(path) || Pending::is_video_ext(path),
+                            |s| s.supports_view_once(),
+                        )
+                }
             }
         )
     }
@@ -9303,12 +9320,12 @@ impl App {
 
     fn queue_media_inspections(&self, ctx: &egui::Context) {
         for staged in &self.pending {
-            if staged.sniffed.is_some() {
-                continue;
-            }
             let (Pending::File(path) | Pending::Document(path)) = &staged.item else {
                 continue;
             };
+            if staged.sniff_state(path).is_some() {
+                continue;
+            }
             let id = staged.id;
             let path = path.clone();
             let tx = self.media_inspects_tx.clone();
@@ -9330,7 +9347,7 @@ impl App {
                 .iter_mut()
                 .find(|s| s.id == outcome.id && matches!(&s.item, Pending::File(p) | Pending::Document(p) if *p == outcome.path))
             {
-                staged.sniffed = Some(outcome.sniffed);
+                staged.sniffed = Some((outcome.path, outcome.sniffed));
                 continue;
             }
             for account in &mut self.accounts {
@@ -9339,7 +9356,7 @@ impl App {
                         s.id == outcome.id
                             && matches!(&s.item, Pending::File(p) | Pending::Document(p) if *p == outcome.path)
                     }) {
-                        staged.sniffed = Some(outcome.sniffed.clone());
+                        staged.sniffed = Some((outcome.path.clone(), outcome.sniffed.clone()));
                     }
                 }
             }
@@ -10293,12 +10310,10 @@ impl App {
                         && stale_cached_missing
                         && let Content::Image { media, .. } | Content::Video { media, .. } =
                             &mut status.content
+                        && let Some(old_path) = media.path.take()
+                        && matches!(status.content, Content::Image { .. })
                     {
-                        if let Some(old_path) = media.path.take()
-                            && matches!(status.content, Content::Image { .. })
-                        {
-                            crate::image_cache::forget(ctx, &crate::util::image_uri(&old_path));
-                        }
+                        crate::image_cache::forget(ctx, &crate::util::image_uri(&old_path));
                     }
                     self.backend.send(Command::FetchStatusMedia { id });
                 }

@@ -417,38 +417,6 @@ fn outgoing(app: &App, chat: &str, content: Content) -> Message {
     )
 }
 
-#[cfg(test)]
-mod tour_session_id_tests {
-    use super::*;
-
-    #[test]
-    fn outgoing_tour_ids_stay_unique_after_provisional_reconciliation() {
-        let root = tempfile::tempdir().unwrap();
-        let (mut app, _) = App::headless(
-            crate::paths::AppDirs::under(root.path()),
-            crate::settings::Settings::default(),
-        );
-        let chat = "1@s.whatsapp.net";
-        app.conversations.insert(chat.into(), Default::default());
-        let first = outgoing(&app, chat, Content::text("first"));
-        append(&mut app, first);
-        append(
-            &mut app,
-            super::super::super::message(chat, "pending-1", true, crate::util::now(), Content::text("temp")),
-        );
-        let sticker = outgoing(&app, chat, Content::text("sticker"));
-        let sticker_id = sticker.id.clone();
-        // Simulate provisional replacement in-place so total message count stays unchanged.
-        app.conversations.get_mut(chat).unwrap().messages.pop();
-        append(&mut app, sticker);
-
-        let poll = outgoing(&app, chat, Content::text("poll"));
-        assert_ne!(poll.id, sticker_id);
-        assert_eq!(sticker_id, "tour-2");
-        assert_eq!(poll.id, "tour-3");
-    }
-}
-
 pub(super) fn update_chat_last(app: &mut App, row: &Message) {
     if let Some(chat) = app.chats.iter_mut().find(|chat| chat.id == row.chat) {
         chat.last_activity = row.timestamp;
@@ -472,4 +440,42 @@ pub(super) fn append(app: &mut App, row: Message) {
         .messages
         .push(row);
     app.scroll_to_bottom = true;
+}
+
+#[cfg(test)]
+mod tour_session_id_tests {
+    use super::*;
+
+    #[test]
+    fn outgoing_tour_ids_stay_unique_after_provisional_reconciliation() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            crate::settings::Settings::default(),
+        );
+        let chat = "1@s.whatsapp.net";
+        app.conversations.insert(chat.into(), Default::default());
+        let first = outgoing(&app, chat, Content::text("first"));
+        append(&mut app, first);
+        append(
+            &mut app,
+            super::super::super::message(
+                chat,
+                "pending-1",
+                true,
+                crate::util::now(),
+                Content::text("temp"),
+            ),
+        );
+        let sticker = outgoing(&app, chat, Content::text("sticker"));
+        let sticker_id = sticker.id.clone();
+        // Simulate provisional replacement in-place so total message count stays unchanged.
+        app.conversations.get_mut(chat).unwrap().messages.pop();
+        append(&mut app, sticker);
+
+        let poll = outgoing(&app, chat, Content::text("poll"));
+        assert_ne!(poll.id, sticker_id);
+        assert_eq!(sticker_id, "tour-2");
+        assert_eq!(poll.id, "tour-3");
+    }
 }

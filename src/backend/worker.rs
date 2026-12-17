@@ -4242,9 +4242,8 @@ impl Worker {
         if let Some(old) = self.contacts.remove(&lid_chat) {
             let merged = match self.contacts.get(&chat) {
                 Some(existing) => {
-                    let nonempty = |s: &Option<String>| {
-                        s.as_ref().is_some_and(|text| !text.is_empty())
-                    };
+                    let nonempty =
+                        |s: &Option<String>| s.as_ref().is_some_and(|text| !text.is_empty());
                     let prefer_old = (old.saved && !existing.saved && nonempty(&old.full_name))
                         || (!nonempty(&existing.full_name) && nonempty(&old.full_name));
                     let (full_name, first_name) = if prefer_old {
@@ -14267,7 +14266,10 @@ impl Worker {
                 return;
             }
         };
-        if let Err(rejection) = crate::upload_limits::validate_existing_file(&path, false) {
+        if let Err(rejection) = crate::upload_limits::validate_existing_path_limit(
+            &path,
+            crate::upload_limits::UploadLimit::InlineGif,
+        ) {
             let error = crate::util::format_upload_limit_rejection(self.locale, &rejection);
             if let Some(pending_id) = pending_id {
                 self.emit(Event::ProvisionalFailed {
@@ -32994,7 +32996,13 @@ mod local_gif_upload_error_tests {
             &super::super::local_gif::LocalGifError::OutputTooLarge,
         );
         assert!(
-            matches!(output_err.0, crate::upload_limits::UploadFailure::Other { retryable: false, .. }),
+            matches!(
+                output_err.0,
+                crate::upload_limits::UploadFailure::Other {
+                    retryable: false,
+                    ..
+                }
+            ),
             "expected non-retryable Other failure, got {:?}",
             output_err.0
         );

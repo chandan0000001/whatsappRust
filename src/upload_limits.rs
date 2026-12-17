@@ -195,7 +195,16 @@ fn is_gif_path_or_magic(path: &Path) -> bool {
         return crate::backend::local_gif::is_gif_path(path);
     };
     let mut header = [0u8; 6];
-    matches!(file.read(&mut header), Ok(6) if crate::backend::local_gif::is_gif_magic(&header))
+    if matches!(file.read(&mut header), Ok(6) if crate::backend::local_gif::is_gif_magic(&header)) {
+        return true;
+    }
+    if crate::backend::local_gif::is_gif_path(path) {
+        return !matches!(
+            sniff_media_file(path),
+            Some(SniffedMedia::Image { .. } | SniffedMedia::Video { .. })
+        );
+    }
+    false
 }
 
 /// Resolves the active limit rule for a file length & path (`180 MB` cap first, then stricter
@@ -540,8 +549,10 @@ fn has_mp4_ftyp(head: &[u8]) -> bool {
         return false;
     }
     head[16..box_end]
-        .chunks_exact(4)
-        .any(is_supported_mp4_brand)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|chunk| is_supported_mp4_brand(chunk))
 }
 
 fn sniff_mp4_reader<R: std::io::Read + std::io::Seek>(reader: R, size: u64) -> SniffedMedia {
