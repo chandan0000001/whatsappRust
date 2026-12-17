@@ -3569,6 +3569,10 @@ impl Call {
                     if !roster.apply(update) {
                         return None;
                     }
+                    let senders = roster.screen_sharing.clone();
+                    if let Some(pipe) = &self.video_pipe {
+                        pipe.set_screen_share_senders(senders);
+                    }
                     return self.someone_answered().or_else(|| Some(self.update()));
                 }
                 // One invited member's answer speaks for that member alone; the call goes on for
@@ -3655,6 +3659,14 @@ impl Call {
                 }
                 if !changed {
                     return None;
+                }
+                let senders = self
+                    .group
+                    .as_ref()
+                    .map(|roster| roster.screen_sharing.clone())
+                    .unwrap_or_default();
+                if let Some(pipe) = &self.video_pipe {
+                    pipe.set_screen_share_senders(senders);
                 }
                 self.someone_answered().or_else(|| Some(self.update()))
             }
@@ -3761,6 +3773,10 @@ impl Call {
                     // One member's camera: their tile goes back to their picture when it stops.
                     // A group's call never turns into a video call, so a request is not asked.
                     if state.is_inactive_for_call_mode() && roster.video_stopped(source) {
+                        let senders = roster.screen_sharing.clone();
+                        if let Some(pipe) = &self.video_pipe {
+                            pipe.set_screen_share_senders(senders);
+                        }
                         return Some(self.update());
                     }
                     return None;
@@ -7941,5 +7957,81 @@ mod screen_share_tests {
                 .is_none()
         );
         assert_eq!(call.update().video_offer, Some(offer2));
+    }
+
+    #[test]
+    fn group_screen_senders_clear_when_participant_leaves_or_stops_video() {
+        use whatsapp_rust::types::group_call::{ScreenShare, ScreenShareState};
+        let mut call = Call::test_snapshot(super::test_offers::GROUP);
+        call.phase = CallPhase::Active;
+        call.video = true;
+        call.video_pipe = Some(super::tests::pipeline_with_a_running_camera());
+        let alice_member = super::test_offers::member("200000000000001", true);
+        let bob_member = super::test_offers::member("200000000000002", true);
+        let bob = bob_member.jid.clone();
+        call.group = Some(GroupRoster::default());
+        call.media(&CallEvent::GroupUpdated(Box::new(
+            super::test_offers::roster(1, vec![alice_member.clone(), bob_member]),
+        )));
+        call.media(&CallEvent::ScreenShareChanged {
+            participant: bob.clone(),
+            screen_share: ScreenShare::new(ScreenShareState::Started, Some(2)),
+        });
+        assert_eq!(
+            call.video_pipe
+                .as_ref()
+                .unwrap()
+                .screen_senders
+                .lock()
+                .unwrap()
+                .clone(),
+            vec![bob.to_non_ad()]
+        );
+
+        // Participant stops video -> screen sender cleared.
+        call.media(&CallEvent::PeerVideoStateChanged {
+            source: bob.clone(),
+            call_creator: super::test_offers::CREATOR.parse().unwrap(),
+            state: whatsapp_rust::voip::VideoState::Stopped,
+            orientation: None,
+            upgrade_token: None,
+        });
+        assert!(
+            call.video_pipe
+                .as_ref()
+                .unwrap()
+                .screen_senders
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Participant shares again, then leaves roster -> screen sender cleared.
+        call.media(&CallEvent::ScreenShareChanged {
+            participant: bob.clone(),
+            screen_share: ScreenShare::new(ScreenShareState::Started, Some(2)),
+        });
+        assert_eq!(
+            call.video_pipe
+                .as_ref()
+                .unwrap()
+                .screen_senders
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+        call.media(&CallEvent::GroupUpdated(Box::new(
+            super::test_offers::roster(2, vec![alice_member]),
+        )));
+        assert!(
+            call.video_pipe
+                .as_ref()
+                .unwrap()
+                .screen_senders
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
     }
 }

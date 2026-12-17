@@ -741,7 +741,8 @@ fn run_pipewire_loop(
                 }
                 spa::buffer::DataType::MemFd => {
                     let fd = data.fd();
-                    if let Some(mapped) = map_memfd_slice(fd, chunk_offset, chunk_size) {
+                    let map_offset = data.as_raw().mapoffset as usize;
+                    if let Some(mapped) = map_memfd_slice(fd, map_offset, chunk_offset, chunk_size) {
                         st.slot.push_copy(
                             fmt,
                             width,
@@ -916,13 +917,36 @@ impl Drop for MappedMemFd {
     }
 }
 
-fn map_memfd_slice(raw_fd: i32, offset: usize, size: usize) -> Option<MappedMemFd> {
+fn map_memfd_slice(
+    raw_fd: i32,
+    map_offset: usize,
+    chunk_offset: usize,
+    size: usize,
+) -> Option<MappedMemFd> {
     if raw_fd < 0 || size == 0 {
         return None;
     }
-    let map_len = offset.checked_add(size)?;
-    // SAFETY: `raw_fd` is a valid PipeWire-managed MemFd for the duration of `Buffer` borrow;
-    // `PROT_READ | MAP_SHARED` maps only up to `offset + size` and unmaps before `Buffer` drops.
+    let total_offset = map_offset.checked_add(chunk_offset)?;
+    let total_end = total_offset.checked_add(size)?;
+    // SAFETY: `raw_fd` is checked `>= 0`; validating `fstat` avoids SIGBUS if a peer
+    // sends an offset/size exceeding the memfd backing size.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(raw_fd, &mut stat) } == 0
+        && stat.st_size >= 0
+        && u64::try_from(total_end).ok()? > stat.st_size as u64
+    {
+        return None;
+    }
+    // SAFETY: `_SC_PAGESIZE` query has no preconditions.
+    let page_raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page_size = usize::try_from(page_raw).ok().filter(|&p| p > 0 && p.is_power_of_two())?;
+    let aligned_offset = total_offset & !(page_size - 1);
+    let in_map_offset = total_offset - aligned_offset;
+    let map_len = in_map_offset.checked_add(size)?;
+    let mmap_offset = libc::off_t::try_from(aligned_offset).ok()?;
+    // SAFETY: `raw_fd` is a valid MemFd descriptor for the duration of the borrow; `mmap_offset`
+    // is page-aligned (`& !(page_size - 1)`), `map_len == in_map_offset + size` covers the slice
+    // safely, and `munmap` runs in `Drop`.
     let ptr = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -930,7 +954,7 @@ fn map_memfd_slice(raw_fd: i32, offset: usize, size: usize) -> Option<MappedMemF
             libc::PROT_READ,
             libc::MAP_SHARED,
             raw_fd,
-            0,
+            mmap_offset,
         )
     };
     if ptr == libc::MAP_FAILED || ptr.is_null() {
@@ -940,7 +964,7 @@ fn map_memfd_slice(raw_fd: i32, offset: usize, size: usize) -> Option<MappedMemF
     Some(MappedMemFd {
         ptr,
         map_len,
-        offset,
+        offset: in_map_offset,
         size,
     })
 }
@@ -987,5 +1011,30 @@ mod tests {
             spa::param::format_utils::parse_format(pod).expect("parse format");
         assert_eq!(media_type, MediaType::Video);
         assert_eq!(media_subtype, MediaSubtype::Raw);
+    }
+
+    #[test]
+    fn map_memfd_slice_handles_nonzero_unaligned_mapoffset_and_bounds() {
+        use std::io::{Seek, Write};
+        let mut file = tempfile::tempfile().unwrap();
+        let mut bytes = vec![0xAAu8; 9000];
+        let payload = b"FRAME-BYTES-AT-NONZERO-MAPOFFSET";
+        let map_offset = 4100; // crosses a 4096 page boundary unaligned
+        let chunk_offset = 27;
+        let total = map_offset + chunk_offset;
+        bytes[total..total + payload.len()].copy_from_slice(payload);
+        file.write_all(&bytes).unwrap();
+        file.rewind().unwrap();
+
+        let fd = file.as_raw_fd();
+        let mapped = map_memfd_slice(fd, map_offset, chunk_offset, payload.len())
+            .expect("maps nonzero mapoffset + chunk_offset");
+        assert_eq!(mapped.as_slice(), payload);
+
+        // Past end of file or overflowing bounds must safely return None.
+        assert!(map_memfd_slice(fd, map_offset, chunk_offset, 10_000).is_none());
+        assert!(map_memfd_slice(-1, map_offset, chunk_offset, 4).is_none());
+        assert!(map_memfd_slice(fd, 0, 0, 0).is_none());
+        assert!(map_memfd_slice(fd, usize::MAX - 10, 20, 4).is_none());
     }
 }

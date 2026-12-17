@@ -422,7 +422,12 @@ fn live(
 
     corner_buttons(ui, app, call, area, remote.is_some());
 
-    bottom_row(ui, area, CONTROL, |ui| controls(ui, app, call, palette));
+    bottom_row(
+        ui,
+        area,
+        controls_height(ui, locale, area.width(), call),
+        |ui| controls(ui, app, call, palette),
+    );
 }
 
 /// Stepping back to the chat and full screen, along the top: neither ends
@@ -672,6 +677,26 @@ fn control(
     .inner
 }
 
+fn controls_height(ui: &egui::Ui, locale: Locale, available_width: f32, call: &CallUpdate) -> f32 {
+    let camera = call.group.is_none() || call.video;
+    let screen_share =
+        crate::calls::screen_share_outbound_supported(call.group.is_some(), call.video);
+    let buttons = 3.0 + f32::from(camera) + f32::from(screen_share);
+    let round_width = buttons * CONTROL + (buttons - 1.0) * CONTROL_GAP;
+    let switch_to_voice = call.group.is_none() && call.video && call.phase == CallPhase::Active;
+    if !switch_to_voice {
+        return CONTROL;
+    }
+    let switch_label = gettext(locale, "Switch to voice");
+    let switch_width =
+        theme::soft_button_width(ui, &switch_label, true) + 4.0 + CONTROL_GAP;
+    if round_width + switch_width > available_width {
+        CONTROL + 38.0
+    } else {
+        CONTROL
+    }
+}
+
 /// Mute, the camera and the speaker, each with its device menu, and hang up.
 fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palette) {
     let locale = app.locale;
@@ -683,11 +708,32 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
     let camera = call.group.is_none() || call.video;
     let screen_share =
         crate::calls::screen_share_outbound_supported(call.group.is_some(), call.video);
+    let switch_to_voice = call.group.is_none() && call.video && call.phase == CallPhase::Active;
+    let switch_label = gettext(locale, "Switch to voice");
+    let switch_width = if switch_to_voice {
+        theme::soft_button_width(ui, &switch_label, true) + 4.0 + CONTROL_GAP
+    } else {
+        0.0
+    };
     let buttons = 3.0 + f32::from(camera) + f32::from(screen_share);
-    {
-        ui.spacing_mut().item_spacing.x = CONTROL_GAP;
-        let width = buttons * CONTROL + (buttons - 1.0) * CONTROL_GAP;
-        ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+    let available = ui.available_width();
+    let round_width = buttons * CONTROL + (buttons - 1.0) * CONTROL_GAP;
+    let stack_switch = switch_to_voice && round_width + switch_width > available;
+    let gap = if available < round_width && buttons > 1.0 {
+        ((available - buttons * CONTROL) / (buttons - 1.0)).clamp(4.0, CONTROL_GAP)
+    } else {
+        CONTROL_GAP
+    };
+    let row_round_width = buttons * CONTROL + (buttons - 1.0) * gap;
+
+    let draw_round_controls = |ui: &mut egui::Ui, app: &mut App| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let inline_width = if !stack_switch {
+            row_round_width + switch_width
+        } else {
+            row_round_width
+        };
+        ui.add_space(((ui.available_width() - inline_width) / 2.0).max(0.0));
 
         // The engine's own mute, which also tells the peer.
         let (icon, tip, fill, tint) = if call.muted {
@@ -712,13 +758,16 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
         device_menu(ui, app, &mute, DeviceKind::Microphone, call, palette);
 
         // The camera: starts video on a voice call, and stops or starts
-        // sending our picture on a video call.
+        // sending our picture on a video call (or ends screen share and
+        // returns to the camera).
         let camera_tip = if !call.video {
             if call.video_upgrade == Some(crate::model::VideoUpgradeState::Waiting) {
                 gettext(locale, "Cancel video request")
             } else {
                 gettext(locale, "Start video")
             }
+        } else if call.screen_sharing {
+            gettext(locale, "Switch to camera")
         } else if call.camera_on {
             gettext(locale, "Turn the camera off")
         } else {
@@ -763,17 +812,9 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
             }
             device_menu(ui, app, &toggle, DeviceKind::Camera, call, palette);
         }
-        if call.group.is_none() && call.video && call.phase == CallPhase::Active {
+        if switch_to_voice && !stack_switch {
             ui.add_space(4.0);
-            if theme::soft_button(
-                ui,
-                palette,
-                Some(Icon::Phone),
-                &gettext(locale, "Switch to voice"),
-                false,
-            )
-            .clicked()
-            {
+            if theme::soft_button(ui, palette, Some(Icon::Phone), &switch_label, false).clicked() {
                 app.actions.push(Action::DowngradeToVoice);
             }
         }
@@ -852,6 +893,24 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
         {
             app.actions.push(Action::HangupCall);
         }
+    };
+
+    if stack_switch {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.horizontal(|ui| {
+                let btn_w = theme::soft_button_width(ui, &switch_label, true);
+                ui.add_space(((ui.available_width() - btn_w) / 2.0).max(0.0));
+                if theme::soft_button(ui, palette, Some(Icon::Phone), &switch_label, false)
+                    .clicked()
+                {
+                    app.actions.push(Action::DowngradeToVoice);
+                }
+            });
+            ui.horizontal(|ui| draw_round_controls(ui, app));
+        });
+    } else {
+        draw_round_controls(ui, app);
     }
 }
 
@@ -1207,7 +1266,12 @@ fn group_live(
     });
     corner_buttons(ui, app, call, area, false);
 
-    let controls_row = bottom_row(ui, area, CONTROL, |ui| controls(ui, app, call, palette));
+    let controls_row = bottom_row(
+        ui,
+        area,
+        controls_height(ui, locale, area.width(), call),
+        |ui| controls(ui, app, call, palette),
+    );
     let mut bottom = controls_row.top() - 20.0;
     // What moved under the call, between the tiles and the controls.
     let notes_height = notes_height(call);
@@ -1728,13 +1792,65 @@ mod tests {
         assert!(!crate::calls::screen_share_outbound_supported(false, true));
         assert!(!crate::calls::screen_share_outbound_supported(true, false));
 
-        // Render group_video, one_to_one, and group_audio controls cleanly via egui without panic.
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            controls(ui, &mut app, &group_video, &palette);
-            controls(ui, &mut app, &one_to_one, &palette);
-            controls(ui, &mut app, &group_audio, &palette);
-        });
-        out.textures_delta.clear();
+        ctx.enable_accesskit();
+        let mut collect_labels =
+            |call: &crate::calls::CallUpdate, width: f32| -> Vec<(String, egui::Rect)> {
+            let area = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 280.0));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(area),
+                    ..Default::default()
+                },
+                |ui| {
+                    bottom_row(
+                        ui,
+                        area,
+                        controls_height(ui, app.locale, area.width(), call),
+                        |ui| controls(ui, &mut app, call, &palette),
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out.platform_output
+                .accesskit_update
+                .map(|tree| {
+                    tree.nodes
+                        .into_iter()
+                        .filter_map(|(_, n)| {
+                            let label = n.label()?.to_owned();
+                            let b = n.bounds()?;
+                            Some((
+                                label,
+                                Rect::from_min_max(
+                                    egui::pos2(b.x0 as f32, b.y0 as f32),
+                                    egui::pos2(b.x1 as f32, b.y1 as f32),
+                                ),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        let gv_labels = collect_labels(&group_video, 640.0);
+        let oo_labels = collect_labels(&one_to_one, 640.0);
+        let ga_labels = collect_labels(&group_audio, 640.0);
+        let has_share = |labels: &[(String, Rect)]| labels.iter().any(|(l, _)| l == "Share screen");
+        #[cfg(target_os = "linux")]
+        assert!(has_share(&gv_labels), "group video must render Share screen button: {gv_labels:?}");
+        assert!(!has_share(&oo_labels), "1:1 video must not render Share screen button");
+        assert!(!has_share(&ga_labels), "group audio must not render Share screen button");
+
+        // Narrow window with active 1:1 video stacks Switch to voice so Hang up is not clipped.
+        let narrow = collect_labels(&one_to_one, 352.0);
+        assert!(
+            narrow.iter().any(|(l, r)| l == "Switch to voice" && r.right() <= 352.5),
+            "narrow Switch to voice missing or clipped: {narrow:?}"
+        );
+        assert!(
+            narrow.iter().any(|(l, r)| l == "Hang up" && r.right() <= 352.5),
+            "narrow Hang up missing or clipped: {narrow:?}"
+        );
     }
 
     #[test]
@@ -1859,6 +1975,10 @@ mod tests {
             .unwrap_or_default();
         assert!(
             video_labels.iter().any(|l| l == "Switch to voice"),
+            "{video_labels:?}"
+        );
+        assert!(
+            video_labels.iter().any(|l| l == "Switch to camera"),
             "{video_labels:?}"
         );
     }
