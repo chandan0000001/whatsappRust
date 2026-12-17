@@ -570,6 +570,7 @@ mod tests {
         worker.blocklist.ids = Some([PEER.into()].into());
         worker
             .handle_command(Command::StickerMade {
+                session_generation: 0,
                 result: Ok("fixture-made-sticker.webp".into()),
                 chat: Some(PEER.into()),
                 quoting: None,

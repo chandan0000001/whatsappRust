@@ -88,6 +88,33 @@ pub fn write(
     turns: u8,
     dir: &Path,
 ) -> Result<PathBuf, String> {
+    write_named(source, width, height, crop, turns, dir, None)
+}
+
+/// Like [`write`], but appends a monotonic unique suffix so identical crops
+/// staged in separate drafts never collide or get deleted out from under another draft.
+pub fn write_unique(
+    source: &PictureSource,
+    width: u32,
+    height: u32,
+    crop: PictureCrop,
+    turns: u8,
+    dir: &Path,
+) -> Result<PathBuf, String> {
+    static NEXT_EDIT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let unique = NEXT_EDIT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    write_named(source, width, height, crop, turns, dir, Some(unique))
+}
+
+fn write_named(
+    source: &PictureSource,
+    width: u32,
+    height: u32,
+    crop: PictureCrop,
+    turns: u8,
+    dir: &Path,
+    unique: Option<u64>,
+) -> Result<PathBuf, String> {
     let picture = match source {
         PictureSource::File(path) => crate::upload_limits::read_file_bounded_sync(
             path,
@@ -107,7 +134,11 @@ pub fn write(
     }?;
     std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let name = super::sticker_store::content_hash(&picture.bytes);
-    let path = dir.join(format!("{name}.{}", picture.extension));
+    let file_name = match unique {
+        Some(id) => format!("{name}-{id}.{}", picture.extension),
+        None => format!("{name}.{}", picture.extension),
+    };
+    let path = dir.join(file_name);
     std::fs::write(&path, picture.bytes).map_err(|error| error.to_string())?;
     Ok(path)
 }
@@ -377,9 +408,29 @@ mod tests {
         assert_eq!(read(&written).dimensions(), (200, 120));
         // The same crop of the same picture lands on the same name, so a
         // second look at it writes nothing new.
-        let again =
-            write(&PictureSource::File(source), 800, 600, crop, 0, &dir).expect("writes it again");
+        let again = write(
+            &PictureSource::File(source.clone()),
+            800,
+            600,
+            crop,
+            0,
+            &dir,
+        )
+        .expect("writes it again");
         assert_eq!(again, written);
+        // Unique crop outputs never share a filename across separate drafts.
+        let unique_a = write_unique(
+            &PictureSource::File(source.clone()),
+            800,
+            600,
+            crop,
+            0,
+            &dir,
+        )
+        .expect("writes first unique crop");
+        let unique_b = write_unique(&PictureSource::File(source), 800, 600, crop, 0, &dir)
+            .expect("writes second unique crop");
+        assert_ne!(unique_a, unique_b);
         // A pasted picture goes the same way, from the pixels it was given.
         let pasted = std::sync::Arc::new([0u8, 0, 255, 255].repeat(800 * 600));
         let pasted = write(&PictureSource::Pasted(pasted), 800, 600, crop, 0, &dir)

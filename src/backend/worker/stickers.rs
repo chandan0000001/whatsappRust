@@ -1156,6 +1156,7 @@ impl Worker {
         let media = self.dirs.media_cache_dir();
         let me = self.me();
         let locale = self.locale;
+        let session_generation = self.privacy_generation;
 
         tokio::spawn(async move {
             let outcome = async {
@@ -1168,6 +1169,7 @@ impl Worker {
             match outcome {
                 Ok((row, raw)) => {
                     let _ = commands.send(Command::Outbound {
+                        session_generation,
                         chat,
                         row: Box::new(row),
                         raw,

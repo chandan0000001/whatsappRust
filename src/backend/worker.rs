@@ -8250,9 +8250,19 @@ impl Worker {
             | Command::VotePoll { chat, .. }
             | Command::EditText { chat, .. }
             | Command::SendStickerPack { chat, .. }
-            | Command::StickerMade {
-                chat: Some(chat), ..
-            } if self.blocklist.contains(&self.canonical_str(chat)) => Some(chat),
+                if self.blocklist.contains(&self.canonical_str(chat)) =>
+            {
+                Some(chat)
+            }
+            Command::StickerMade {
+                session_generation,
+                chat: Some(chat),
+                ..
+            } if *session_generation == self.privacy_generation
+                && self.blocklist.contains(&self.canonical_str(chat)) =>
+            {
+                Some(chat)
+            }
             _ => None,
         };
         let writable = |chat: &str| match &command {
@@ -8783,6 +8793,7 @@ impl Worker {
                 chat, width, height, rgba, view_once, caption, mentions, quoting,
             ),
             Command::Outbound {
+                session_generation,
                 chat,
                 row,
                 raw,
@@ -8790,23 +8801,44 @@ impl Worker {
                 pending_id,
                 attempt,
             } => {
+                if session_generation != self.privacy_generation {
+                    if let Some(pid) = &pending_id {
+                        self.local_gif_cancellations.remove(&(pid.clone(), attempt));
+                    }
+                    return;
+                }
                 if let Some(pid) = &pending_id {
                     self.local_gif_cancellations.remove(&(pid.clone(), attempt));
                 }
-                self.outbound(chat, *row, raw, turn, pending_id, attempt);
+                self.outbound(
+                    chat,
+                    *row,
+                    raw,
+                    turn,
+                    pending_id,
+                    attempt,
+                    session_generation,
+                );
             }
             Command::ProvisionalStage {
+                session_generation,
                 chat,
                 pending_id,
                 attempt,
                 stage,
-            } => self.emit(Event::ProvisionalStage {
-                chat,
-                pending_id,
-                attempt,
-                stage,
-            }),
+            } => {
+                if session_generation != self.privacy_generation {
+                    return;
+                }
+                self.emit(Event::ProvisionalStage {
+                    chat,
+                    pending_id,
+                    attempt,
+                    stage,
+                });
+            }
             Command::ProvisionalFailed {
+                session_generation,
                 chat,
                 pending_id,
                 attempt,
@@ -8815,6 +8847,9 @@ impl Worker {
             } => {
                 self.local_gif_cancellations
                     .remove(&(pending_id.clone(), attempt));
+                if session_generation != self.privacy_generation {
+                    return;
+                }
                 self.emit(Event::ProvisionalFailed {
                     chat,
                     pending_id,
@@ -9371,6 +9406,7 @@ impl Worker {
                 let commands = self.commands.clone();
                 let dir = self.dirs.sticker_cache_dir().join("made");
                 let locale = self.locale;
+                let session_generation = self.privacy_generation;
                 tokio::task::spawn_blocking(move || {
                     let result = crate::upload_limits::read_file_bounded_sync(
                         &source,
@@ -9393,6 +9429,7 @@ impl Worker {
                         Ok(path)
                     });
                     let _ = commands.send(Command::StickerMade {
+                        session_generation,
                         result,
                         chat,
                         quoting,
@@ -9400,22 +9437,28 @@ impl Worker {
                 });
             }
             Command::StickerMade {
+                session_generation,
                 result,
                 chat,
                 quoting,
-            } => match (result, chat) {
-                (Ok(path), Some(chat)) => self.send_sticker(chat, path, quoting, None, 0),
-                (Ok(path), None) => {
-                    self.favorite_sticker(&path);
-                    self.emit(Event::Info(
-                        crate::i18n::gettext(self.locale, "Added to favorites").into_owned(),
-                    ));
+            } => {
+                if session_generation != self.privacy_generation {
+                    return;
                 }
-                (Err(error), _) => self.emit(Event::Error(
-                    crate::i18n::gettext(self.locale, "Could not make the sticker: {error}")
-                        .replace("{error}", &sticker_failure(self.locale, &error)),
-                )),
-            },
+                match (result, chat) {
+                    (Ok(path), Some(chat)) => self.send_sticker(chat, path, quoting, None, 0),
+                    (Ok(path), None) => {
+                        self.favorite_sticker(&path);
+                        self.emit(Event::Info(
+                            crate::i18n::gettext(self.locale, "Added to favorites").into_owned(),
+                        ));
+                    }
+                    (Err(error), _) => self.emit(Event::Error(
+                        crate::i18n::gettext(self.locale, "Could not make the sticker: {error}")
+                            .replace("{error}", &sticker_failure(self.locale, &error)),
+                    )),
+                }
+            }
             Command::PreparePicturePreview {
                 target,
                 width,
@@ -9464,8 +9507,9 @@ impl Worker {
                 let commands = self.commands.clone();
                 let dir = self.dirs.media_cache_dir().join("edited");
                 tokio::task::spawn_blocking(move || {
-                    let result =
-                        super::picture_edit::write(&source, width, height, crop, turns, &dir);
+                    let result = super::picture_edit::write_unique(
+                        &source, width, height, crop, turns, &dir,
+                    );
                     let _ = commands.send(Command::PictureEdited { target, result });
                 });
             }
@@ -13410,6 +13454,7 @@ impl Worker {
                 name,
             );
             let locale = self.locale;
+            let session_generation = self.privacy_generation;
 
             tokio::spawn(async move {
                 let outcome = async {
@@ -13470,6 +13515,7 @@ impl Worker {
                         // Stamped now, after the one before it, so it sorts after it.
                         row.timestamp = crate::util::now();
                         let _ = commands.send(Command::Outbound {
+                            session_generation,
                             chat,
                             row: Box::new(row),
                             raw,
@@ -13551,6 +13597,7 @@ impl Worker {
             String::new(),
         );
         let locale = self.locale;
+        let session_generation = self.privacy_generation;
 
         tokio::spawn(async move {
             let outcome = async {
@@ -13603,6 +13650,7 @@ impl Worker {
                     // Stamped now, after the one before it, so it sorts after it.
                     row.timestamp = crate::util::now();
                     let _ = commands.send(Command::Outbound {
+                        session_generation,
                         chat,
                         row: Box::new(row),
                         raw,
@@ -13654,6 +13702,7 @@ impl Worker {
         let dir = self.dirs.media_cache_dir();
         let me = self.me();
         let locale = self.locale;
+        let session_generation = self.privacy_generation;
 
         tokio::spawn(async move {
             let outcome = async {
@@ -13676,6 +13725,7 @@ impl Worker {
                 Ok((mut row, raw)) => {
                     row.quoted = shown;
                     let _ = commands.send(Command::Outbound {
+                        session_generation,
                         chat,
                         row: Box::new(row),
                         raw,
@@ -13796,6 +13846,7 @@ impl Worker {
         let dir = self.dirs.media_cache_dir();
         let me = self.me();
         let locale = self.locale;
+        let session_generation = self.privacy_generation;
 
         tokio::spawn(async move {
             let outcome = async {
@@ -13807,6 +13858,7 @@ impl Worker {
                 .map_err(UploadTaskError::from_read)?;
                 if let Some(pid) = &pending_id {
                     let _ = commands.send(Command::ProvisionalStage {
+                        session_generation,
                         chat: chat.clone(),
                         pending_id: pid.clone(),
                         attempt,
@@ -13822,6 +13874,7 @@ impl Worker {
             match outcome {
                 Ok((row, raw)) => {
                     let _ = commands.send(Command::Outbound {
+                        session_generation,
                         chat,
                         row: Box::new(row),
                         raw,
@@ -13841,6 +13894,7 @@ impl Worker {
                     };
                     if let Some(pending_id) = pending_id {
                         let _ = commands.send(Command::ProvisionalFailed {
+                            session_generation,
                             chat,
                             pending_id,
                             attempt,
@@ -13903,6 +13957,7 @@ impl Worker {
         let dir = self.dirs.media_cache_dir();
         let me = self.me();
         let locale = self.locale;
+        let session_generation = self.privacy_generation;
 
         tokio::spawn(async move {
             let outcome = async {
@@ -13924,6 +13979,7 @@ impl Worker {
                 .map_err(|error| UploadTaskError::from(error.to_string()))??;
                 if let Some(pid) = &pending_id {
                     let _ = commands.send(Command::ProvisionalStage {
+                        session_generation,
                         chat: chat.clone(),
                         pending_id: pid.clone(),
                         attempt,
@@ -13948,6 +14004,7 @@ impl Worker {
             match outcome {
                 Ok((row, raw)) => {
                     let _ = commands.send(Command::Outbound {
+                        session_generation,
                         chat,
                         row: Box::new(row),
                         raw,
@@ -13967,6 +14024,7 @@ impl Worker {
                     };
                     if let Some(pending_id) = pending_id {
                         let _ = commands.send(Command::ProvisionalFailed {
+                            session_generation,
                             chat,
                             pending_id,
                             attempt,
@@ -14049,6 +14107,7 @@ impl Worker {
         let dir = self.dirs.media_cache_dir();
         let me = self.me();
         let locale = self.locale;
+        let session_generation = self.privacy_generation;
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Some(pid) = &pending_id {
             self.local_gif_cancellations
@@ -14062,6 +14121,7 @@ impl Worker {
                     .map_err(|error| UploadTaskError::from_local_gif(locale, &path, &error))?;
                 if let Some(pid) = &pending_id {
                     let _ = commands.send(Command::ProvisionalStage {
+                        session_generation,
                         chat: chat.clone(),
                         pending_id: pid.clone(),
                         attempt,
@@ -14079,6 +14139,7 @@ impl Worker {
             match outcome {
                 Ok((row, raw)) => {
                     let _ = commands.send(Command::Outbound {
+                        session_generation,
                         chat,
                         row: Box::new(row),
                         raw,
@@ -14098,6 +14159,7 @@ impl Worker {
                     };
                     if let Some(pending_id) = pending_id {
                         let _ = commands.send(Command::ProvisionalFailed {
+                            session_generation,
                             chat,
                             pending_id,
                             attempt,
@@ -14117,6 +14179,7 @@ impl Worker {
     }
 
     /// Archives and sends an uploaded attachment message, then resolves its turn.
+    #[allow(clippy::too_many_arguments)]
     fn outbound(
         &mut self,
         chat: ChatId,
@@ -14125,7 +14188,11 @@ impl Worker {
         turn: Option<SendTurn>,
         pending_id: Option<String>,
         attempt: u64,
+        session_generation: u64,
     ) {
+        if session_generation != self.privacy_generation {
+            return;
+        }
         let done = match turn {
             // Staged before a sign-out: the account it was meant for is gone.
             // Dropping `done` lets the next one in line go.
@@ -14180,8 +14247,21 @@ impl Worker {
         let expiration = self.apply_ephemeral(&chat, &mut message);
         let raw = attachment_archive_raw(&message);
         let id = row.id.clone();
+        let media_path = row.content.media().and_then(|media| media.path.clone());
+        let is_provisional = pending_id.is_some();
         if !self.store_message_reconciling(row, Some(raw), None, pending_id.map(|id| (id, attempt)))
         {
+            if let Some(path) = media_path
+                && path.starts_with(self.dirs.media_cache_dir())
+                && matches!(self.archive.file_in_use(&path), Ok(false))
+            {
+                self.drop_cached_media(&[path]);
+            }
+            if !is_provisional {
+                self.emit(Event::Error(
+                    crate::i18n::gettext(self.locale, "Could not save message.").into_owned(),
+                ));
+            }
             return;
         }
         tokio::spawn(send_outgoing(
@@ -21388,7 +21468,15 @@ mod tests {
                 Some("Original")
             );
             let id = row.id.clone();
-            worker.outbound(row.chat.clone(), row, raw.encode_to_vec(), None, None, 0);
+            worker.outbound(
+                row.chat.clone(),
+                row,
+                raw.encode_to_vec(),
+                None,
+                None,
+                0,
+                worker.privacy_generation,
+            );
             let archived = wa::Message::decode_from_slice(
                 &worker
                     .archive
@@ -21516,6 +21604,7 @@ mod tests {
                 None,
                 None,
                 0,
+                worker.privacy_generation,
             );
             let archived = wa::Message::decode_from_slice(
                 &worker
@@ -28423,6 +28512,7 @@ mod receipt_tests {
             ),
             (
                 Command::StickerMade {
+                    session_generation: 0,
                     result: Ok("/fixture/made-sticker.webp".into()),
                     chat: Some(PEER.into()),
                     quoting: quoting.clone(),
@@ -28531,6 +28621,7 @@ mod receipt_tests {
             None,
             Some("local-pending-7".into()),
             2,
+            worker.privacy_generation,
         );
         tokio::task::yield_now().await;
 
@@ -28598,6 +28689,7 @@ mod receipt_tests {
             None,
             Some("local-pending-8".into()),
             1,
+            worker.privacy_generation,
         );
         tokio::task::yield_now().await;
 
@@ -28652,6 +28744,128 @@ mod receipt_tests {
         let rows = worker.archive.messages(&chat, None, 50).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, Delivery::Failed);
+    }
+
+    #[tokio::test]
+    async fn stale_session_media_completions_are_rejected_without_archive_or_send() {
+        let (mut worker, events, mut commands, _) = receipt_tests::worker();
+        let directory = tempfile::tempdir().unwrap();
+        let store = whatsapp_rust::store::SqliteStore::open(
+            directory.path().join("session.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let bot = Bot::builder().with_backend(store).build().await.unwrap();
+        worker.client = Some(bot.client());
+        worker.archive.ensure_chat(PEER, "Peer").unwrap();
+
+        let chat: ChatId = PEER.into();
+        let stale_generation = worker.privacy_generation;
+        // Simulate account logout/relink bumping session generation before in-flight tasks finish.
+        worker.privacy_generation = stale_generation.wrapping_add(1);
+
+        let row = own_message("stale-outbound-1", 501);
+        let raw = wa::Message::text("stale-media").encode_to_vec();
+        worker
+            .handle_command(Command::Outbound {
+                session_generation: stale_generation,
+                chat: chat.clone(),
+                row: Box::new(row),
+                raw,
+                turn: None,
+                pending_id: Some("pending-stale-1".into()),
+                attempt: 1,
+            })
+            .await;
+        worker
+            .handle_command(Command::ProvisionalStage {
+                session_generation: stale_generation,
+                chat: chat.clone(),
+                pending_id: "pending-stale-1".into(),
+                attempt: 1,
+                stage: crate::model::ProvisionalStage::Uploading,
+            })
+            .await;
+        worker
+            .handle_command(Command::ProvisionalFailed {
+                session_generation: stale_generation,
+                chat: chat.clone(),
+                pending_id: "pending-stale-1".into(),
+                attempt: 1,
+                error: "stale failure".into(),
+                retryable: true,
+            })
+            .await;
+        worker
+            .handle_command(Command::StickerMade {
+                session_generation: stale_generation,
+                result: Ok(directory.path().join("stale-sticker.webp")),
+                chat: Some(chat.clone()),
+                quoting: None,
+            })
+            .await;
+        tokio::task::yield_now().await;
+
+        assert!(
+            worker.archive.messages(&chat, None, 50).unwrap().is_empty(),
+            "stale session completions must never write to the current account archive"
+        );
+        assert!(worker.awaiting_ack.is_empty());
+        assert!(commands.try_recv().is_err());
+        let emitted: Vec<_> = events.try_iter().collect();
+        assert!(
+            emitted.is_empty(),
+            "stale session events must not reach UI: {emitted:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_provisional_outbound_reports_error_and_drops_orphan_cache_on_archive_rejection() {
+        let (mut worker, events, mut commands, _) = worker();
+        let directory = tempfile::tempdir().unwrap();
+        let store = whatsapp_rust::store::SqliteStore::open(
+            directory.path().join("session.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let bot = Bot::builder().with_backend(store).build().await.unwrap();
+        worker.client = Some(bot.client());
+        worker.archive.ensure_chat(PEER, "Peer").unwrap();
+        worker.archive.set_query_only(true);
+
+        let cache = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache).unwrap();
+        let orphan = cache.join("orphan-rejected.jpg");
+        std::fs::write(&orphan, b"jpeg-bytes").unwrap();
+
+        let chat: ChatId = PEER.into();
+        let mut row = own_message("non-prov-reject-1", 502);
+        let mut media_info = media(None, None, None, None);
+        media_info.path = Some(orphan.clone());
+        row.content = Content::Image {
+            motion: None,
+            caption: None,
+            media: media_info,
+        };
+        let raw = wa::Message::text("non-prov").encode_to_vec();
+        worker.outbound(
+            chat.clone(),
+            row,
+            raw,
+            None,
+            None,
+            0,
+            worker.privacy_generation,
+        );
+        tokio::task::yield_now().await;
+
+        assert!(!orphan.exists(), "orphan cache file should be cleaned up");
+        assert!(commands.try_recv().is_err());
+        let emitted: Vec<_> = events.try_iter().collect();
+        assert!(
+            emitted.iter().any(|e| matches!(e, Event::Error(_))),
+            "non-provisional caller must see an error when archive rejects: {emitted:?}"
+        );
     }
 
     #[test]
@@ -31455,7 +31669,15 @@ mod send_order_tests {
         let mut next = next.unwrap();
         let row = crate::archive::tests::message(&chat, "attachment", 100, true);
         // The test worker has no client, so `outbound` gives up and drops `done`.
-        worker.outbound(chat, row, Vec::new(), Some(turn), None, 0);
+        worker.outbound(
+            chat,
+            row,
+            Vec::new(),
+            Some(turn),
+            None,
+            0,
+            worker.privacy_generation,
+        );
         assert!(matches!(next.try_recv(), Err(TryRecvError::Closed)));
     }
 
@@ -31482,7 +31704,15 @@ mod send_order_tests {
             caption: None,
             media: attachment,
         };
-        worker.outbound(chat.clone(), row, Vec::new(), Some(turn), None, 0);
+        worker.outbound(
+            chat.clone(),
+            row,
+            Vec::new(),
+            Some(turn),
+            None,
+            0,
+            worker.privacy_generation,
+        );
         assert!(matches!(next.try_recv(), Err(TryRecvError::Closed)));
         assert!(
             worker
@@ -31508,7 +31738,15 @@ mod send_order_tests {
         let (_, turn) = worker.send_turn(&chat);
         let gate = turn.gate.clone();
         let row = crate::archive::tests::message(&chat, "attachment", 100, true);
-        worker.outbound(chat, row, Vec::new(), Some(turn), None, 0);
+        worker.outbound(
+            chat,
+            row,
+            Vec::new(),
+            Some(turn),
+            None,
+            0,
+            worker.privacy_generation,
+        );
         assert!(!gate.cancel());
         assert!(!gate.is_cancelled());
     }
@@ -31522,7 +31760,15 @@ mod send_order_tests {
         let mut next = next.unwrap();
         worker.privacy_generation = worker.privacy_generation.wrapping_add(1);
         let row = crate::archive::tests::message(&chat, "attachment", 100, true);
-        worker.outbound(chat.clone(), row, Vec::new(), Some(turn), None, 0);
+        worker.outbound(
+            chat.clone(),
+            row,
+            Vec::new(),
+            Some(turn),
+            None,
+            0,
+            worker.privacy_generation,
+        );
         assert!(matches!(next.try_recv(), Err(TryRecvError::Closed)));
         // Dropped before the connection is looked at, so nothing is reported.
         assert!(

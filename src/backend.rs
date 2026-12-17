@@ -954,6 +954,7 @@ pub enum Command {
     },
     /// Internal: a made sticker, and where it goes.
     StickerMade {
+        session_generation: u64,
         result: Result<PathBuf, String>,
         chat: Option<ChatId>,
         quoting: Option<crate::model::ReplyTarget>,
@@ -1259,6 +1260,7 @@ pub enum Command {
     },
     /// Internal uploaded attachment ready for archiving and sending.
     Outbound {
+        session_generation: u64,
         chat: ChatId,
         row: Box<Message>,
         raw: Vec<u8>,
@@ -1270,6 +1272,7 @@ pub enum Command {
     },
     /// Internal progress transition for an optimistic provisional send.
     ProvisionalStage {
+        session_generation: u64,
         chat: ChatId,
         pending_id: String,
         attempt: u64,
@@ -1277,6 +1280,7 @@ pub enum Command {
     },
     /// Internal failure for an optimistic provisional send before archiving.
     ProvisionalFailed {
+        session_generation: u64,
         chat: ChatId,
         pending_id: String,
         attempt: u64,
