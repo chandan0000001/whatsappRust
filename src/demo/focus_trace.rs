@@ -393,6 +393,17 @@ fn focus_stop(trace: &mut Trace, stop: Stop) {
         Stop::Messages => trace.press("Alt+2", egui::Key::Num2, alt()),
         Stop::Composer => {}
         _ => {
+            // A staged file's review controls appear only once its
+            // inspection thread reports the file is a static picture
+            // (attachment_preview::inspect_staged_file). On a slow
+            // runner that thread needs more than the usual settle
+            // frames, so wait until the control is drawn, bounded.
+            for _ in 0..120 {
+                if control(&trace.ctx, stop).is_some() {
+                    break;
+                }
+                trace.frame("focus", Vec::new());
+            }
             let id = control(&trace.ctx, stop).expect("drawn");
             trace.ctx.memory_mut(|memory| memory.request_focus(id));
             trace.settle("focus", 3);

@@ -26,7 +26,7 @@ libraries:
 nfpm:
   name: whatsappRust
   maintainer: Carmine Paolino <carmine@paolino.me>
-  homepage: https://github.com/chandan0000001/whatsappRust
+  homepage: https://github.com/chandanpersonal01/whatsappRust
   description: Fast native WhatsApp client
   license: MIT
   provides: [fastsapp]
@@ -186,7 +186,16 @@ targets:
       local: dist/whatsappRust-v@VERSION@-aarch64-unknown-linux-gnu.tar.gz
       release_asset: whatsappRust-v@VERSION@-aarch64-unknown-linux-gnu.tar.gz
 release:
-  repository: chandan0000001/whatsappRust
+  # PR packaging validation downloads the published v0.13.1 fixture
+  # (packaging.yml's default version) from this repository. The fork
+  # has never published a release, so the fixture must come from
+  # upstream, whose v0.13.1 assets exist (verified in CI run
+  # 50261923414, which 404ed against the fork repo). Change this to
+  # the fork owner before the first real fork release; publishing
+  # is gated off until then and would fail safe without write
+  # access. The repository moved chandan0000001 -> chandanpersonal01
+  # by transfer in Phase 26D.
+  repository: crmne/zapfast
   checksums: checksums.txt
   prereleases: true
 assets:
@@ -201,7 +210,7 @@ assets:
     local: dist/whatsappRust-v@VERSION@-macos-universal.dmg
   SOURCE:
     file: whatsappRust-@VERSION@.tar.gz
-    url: https://github.com/chandan0000001/whatsappRust/archive/refs/tags/v@VERSION@.tar.gz
+    url: https://github.com/chandanpersonal01/whatsappRust/archive/refs/tags/v@VERSION@.tar.gz
     checksummed: false
     local: dist/whatsappRust-@VERSION@.tar.gz
 templates:
