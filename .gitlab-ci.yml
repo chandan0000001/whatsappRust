@@ -1,0 +1,107 @@
+# Windows and macOS build validation on GitLab hosted runners.
+#
+# Why GitLab (Phase 26D): GitHub Actions is blocked by an account
+# billing lock, Azure signup requires a credit card, Cirrus CI is
+# unreachable from India, and AppVeyor's hard 60-minute job quota
+# kills this build mid-compile (runs 1.0.13-1.0.15, exactly 60m00s
+# each). GitLab documents its hosted Windows runners (Free tier:
+# saas-windows-medium-amd64, Windows 2022, 2 vCPU, 7.5 GB RAM,
+# 75 GB disk, Visual Studio Build Tools, CMake, Ruby, Chocolatey)
+# and job timeouts are set here, at 3h, instead of a hard cap.
+# macOS hosted runners (saas-macos-medium-m1) are documented under
+# Premium/Ultimate or the open-source program, so the macOS job
+# may be refused on a free account; the first pipeline will show
+# that immediately. No signing or publishing credentials anywhere.
+
+stages:
+  - build
+
+windows-build:
+  stage: build
+  tags:
+    - saas-windows-medium-amd64
+  timeout: 3h
+  cache:
+    key:
+      files:
+        - Cargo.lock
+    paths:
+      - target/release/build
+      - target/release/deps
+      - target/release/.fingerprint
+  script:
+    - |
+      if (-not (Test-Path C:\Strawberry\perl\bin\perl.exe)) {
+        Invoke-WebRequest -Uri https://github.com/StrawberryPerl/Perl-Dist-Strawberry/releases/download/SP_54051_64bit/strawberry-perl-5.40.5.1-64bit-portable.zip -OutFile strawberry-perl.zip
+        Expand-Archive -Path strawberry-perl.zip -DestinationPath C:\Strawberry -Force
+      }
+      $env:Path = "C:\Strawberry\perl\bin;C:\Strawberry\c\bin;" + $env:Path
+      perl -MLocale::Maketext::Simple -e 'print qq(Locale::Maketext::Simple OK\n)'
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    - |
+      if (-not (Test-Path "$env:USERPROFILE\.cargo\bin\cargo.exe")) {
+        Invoke-WebRequest -Uri https://win.rustup.rs -OutFile rustup-init.exe
+        .\rustup-init.exe -y --default-toolchain 1.98.0 --profile minimal
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      }
+      $env:Path = "$env:USERPROFILE\.cargo\bin;" + $env:Path
+      rustup component add rustfmt clippy
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      rustc --version
+      cargo --version
+    - cargo fmt --all --check
+    - |
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      cargo build --release --locked
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      .\target\release\whatsappRust.exe --version
+    - |
+      dotnet tool install --global wix --version 5.0.2
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      wix extension add --global WixToolset.Util.wixext/5.0.2
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      $env:Path += ";$env:USERPROFILE\.dotnet\tools"
+      $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+      $payload = "msi-payload"
+      New-Item -ItemType Directory -Force $payload | Out-Null
+      Copy-Item target\release\whatsappRust.exe, README.md, LICENSE, THIRD-PARTY-NOTICES.md, packaging\windows\whatsapprust-installer.txt $payload
+      wix build packaging\windows\whatsappRust.wxs -arch x64 -ext WixToolset.Util.wixext -d Version=$version -d SourceDir=$(Resolve-Path $payload) -pdbtype none -o whatsappRust-v$version-x86_64-pc-windows-msvc.msi
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      Get-ChildItem whatsappRust-v$version-x86_64-pc-windows-msvc.msi
+  artifacts:
+    paths:
+      - target/release/whatsappRust.exe
+      - whatsappRust-*-x86_64-pc-windows-msvc.msi
+    expire_in: 1 week
+
+macos-build:
+  stage: build
+  tags:
+    - saas-macos-medium-m1
+  image: macos-26-xcode-26
+  timeout: 3h
+  variables:
+    HOMEBREW_NO_AUTO_UPDATE: "1"
+  cache:
+    key:
+      files:
+        - Cargo.lock
+    paths:
+      - target/release/build
+      - target/release/deps
+      - target/release/.fingerprint
+  script:
+    - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.98.0 --profile minimal
+    - export PATH="$HOME/.cargo/bin:$PATH" && rustup component add rustfmt clippy && rustc --version && cargo --version
+    - export PATH="$HOME/.cargo/bin:$PATH" && cargo fmt --all --check
+    - export PATH="$HOME/.cargo/bin:$PATH" && cargo build --release --locked
+    - ./target/release/whatsappRust --version
+    - version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1) && bash packaging/macos/bundle.sh target/release/whatsappRust dist/whatsappRust.app "$version"
+    - test -x dist/whatsappRust.app/Contents/MacOS/whatsappRust
+    - test -f dist/whatsappRust.app/Contents/Resources/whatsappRust.icns
+    - lipo dist/whatsappRust.app/Contents/MacOS/whatsappRust -info
+    - python3 -c "import plistlib; d=plistlib.load(open('dist/whatsappRust.app/Contents/Info.plist','rb')); assert d['CFBundleExecutable'] == 'whatsappRust'; assert d['CFBundleIdentifier'] == 'io.github.chandan0000001.whatsappRust'; print('Info.plist OK:', d['CFBundleShortVersionString'])"
+  artifacts:
+    paths:
+      - dist/whatsappRust.app
+    expire_in: 1 week
