@@ -804,10 +804,17 @@ mod tests {
             "WHATSAPPRUST_HOST_XDG_ACTIVE" => Some("1".into()),
             _ => default_env(key),
         }));
+        // The XDG override check only exists where the directories
+        // crate reads XDG dirs (Linux and other Unix, not macOS;
+        // Windows ignores them entirely), matching the cfg in
+        // is_isolated_profile_from. Asserting it everywhere failed
+        // the Windows and macOS test jobs in CI (run 50233625839).
+        #[cfg(all(unix, not(target_os = "macos")))]
         assert!(is_isolated_profile_from(|key| match key {
             "XDG_STATE_HOME" => Some("/tmp/profile/state".into()),
             _ => default_env(key),
         }));
+        #[cfg(all(unix, not(target_os = "macos")))]
         assert!(!is_isolated_profile_from(|key| match key {
             "XDG_STATE_HOME" => Some("/home/tester/.local/state".into()),
             _ => default_env(key),
