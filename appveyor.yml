@@ -6,15 +6,18 @@
 # quota on all plans); add it once the build is proven and caching
 # makes it fit.
 #
-# Builds 1.0.13 and 1.0.14 both hit AppVeyor's hard 60-minute job
-# quota mid-compile (exactly 60m00s each, final crates compiling).
-# Two mitigations: CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 for this
-# CI build only (parallelizes the final crate, which the shipped
-# profile builds with codegen-units = 1; the resulting exe is for
-# build validation, shipped releases keep the Cargo.toml profile),
-# and a Cargo.lock-keyed cache of the registry, git checkouts,
-# compiled deps and Strawberry Perl so repeat builds resume instead
-# of recompiling the world.
+# Builds 1.0.13 to 1.0.15 all hit AppVeyor's hard 60-minute job
+# quota mid-compile (exactly 60m00s each). Mitigations for this CI
+# build only: CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 (parallelizes
+# the final crate, which the shipped profile builds with
+# codegen-units = 1), CARGO_PROFILE_RELEASE_OPT_LEVEL=2 and
+# CARGO_PROFILE_RELEASE_LTO=false, because dependency compilation
+# at opt-level 3 plus thin LTO simply does not fit one hour on
+# this runner. The resulting exe is for Windows build and MSI
+# validation only; shipped releases keep the Cargo.toml profile.
+# A Cargo.lock-keyed cache of the registry, git checkouts,
+# compiled deps and Strawberry Perl additionally makes repeat
+# builds resume instead of recompiling the world.
 cache:
   - '%USERPROFILE%\.cargo\registry -> Cargo.lock'
   - '%USERPROFILE%\.cargo\git -> Cargo.lock'
@@ -77,6 +80,8 @@ build_script:
   - ps: |
       $env:Path = "C:\Strawberry\perl\bin;C:\Strawberry\c\bin;" + $env:Path
       $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16"
+      $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = "2"
+      $env:CARGO_PROFILE_RELEASE_LTO = "false"
       cargo fmt --all --check
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       cargo build --release --locked
