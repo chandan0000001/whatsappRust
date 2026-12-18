@@ -6,6 +6,23 @@
 # quota on all plans); add it once the build is proven and caching
 # makes it fit.
 #
+# Builds 1.0.13 and 1.0.14 both hit AppVeyor's hard 60-minute job
+# quota mid-compile (exactly 60m00s each, final crates compiling).
+# Two mitigations: CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 for this
+# CI build only (parallelizes the final crate, which the shipped
+# profile builds with codegen-units = 1; the resulting exe is for
+# build validation, shipped releases keep the Cargo.toml profile),
+# and a Cargo.lock-keyed cache of the registry, git checkouts,
+# compiled deps and Strawberry Perl so repeat builds resume instead
+# of recompiling the world.
+cache:
+  - '%USERPROFILE%\.cargo\registry -> Cargo.lock'
+  - '%USERPROFILE%\.cargo\git -> Cargo.lock'
+  - 'C:\projects\whatsapprust\target\release\build -> Cargo.lock'
+  - 'C:\projects\whatsapprust\target\release\deps -> Cargo.lock'
+  - 'C:\projects\whatsapprust\target\release\.fingerprint -> Cargo.lock'
+  - 'C:\Strawberry -> appveyor.yml'
+
 # Do NOT set $ErrorActionPreference = "Stop" in these PowerShell
 # blocks: rustup and cargo write progress and warnings to stderr,
 # and with Stop set, PowerShell 5.1 turns the first stderr line
@@ -59,6 +76,7 @@ install:
 build_script:
   - ps: |
       $env:Path = "C:\Strawberry\perl\bin;C:\Strawberry\c\bin;" + $env:Path
+      $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16"
       cargo fmt --all --check
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       cargo build --release --locked
