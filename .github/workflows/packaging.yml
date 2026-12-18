@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Published version (empty tests the published v0.13.1 fixture)
+        description: Published fork version (empty validates configuration only; there is no fork fixture release to download)
         type: string
         default: ''
       publish:
@@ -57,7 +57,13 @@ jobs:
     uses: crmne/native-packages/.github/workflows/package.yml@76cc4b13f7d7cb02bfe69d520b90623bfe9c1f51 # v0.16.1
     with:
       targets: linux-amd64,linux-arm64
-      version: ${{ inputs.version || 'v0.13.1' }}
+      # No version means configuration validation only. The old
+      # default downloaded upstream's published v0.13.1 fixture, but
+      # this fork's asset names (whatsappRust-*) can never match
+      # upstream's (zapfast-*), so that download 404s in PR runs
+      # (verified in run 50354100500). Pass an explicit version only
+      # for a real fork release, after release binaries exist.
+      version: ${{ inputs.version }}
       publish: ${{ inputs.publish == true && inputs.version != '' }}
     secrets: inherit
 
@@ -102,6 +108,9 @@ jobs:
 
   installation:
     name: Install (${{ matrix.os }}, ${{ matrix.image }})
+    # Without a version the packaging job uploads no artifact to
+    # install (see the version comment on the packaging job).
+    if: inputs.version != ''
     needs: packaging
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -129,6 +138,7 @@ jobs:
   # ALSA as a desktop would. Runners have no FUSE: it unpacks itself to run.
   appimage:
     name: AppImage (${{ matrix.os }})
+    if: inputs.version != ''
     needs: packaging
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10

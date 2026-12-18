@@ -186,16 +186,13 @@ targets:
       local: dist/whatsappRust-v@VERSION@-aarch64-unknown-linux-gnu.tar.gz
       release_asset: whatsappRust-v@VERSION@-aarch64-unknown-linux-gnu.tar.gz
 release:
-  # PR packaging validation downloads the published v0.13.1 fixture
-  # (packaging.yml's default version) from this repository. The fork
-  # has never published a release, so the fixture must come from
-  # upstream, whose v0.13.1 assets exist (verified in CI run
-  # 50261923414, which 404ed against the fork repo). Change this to
-  # the fork owner before the first real fork release; publishing
-  # is gated off until then and would fail safe without write
-  # access. The repository moved chandan0000001 -> chandanpersonal01
-  # by transfer in Phase 26D.
-  repository: crmne/zapfast
+  # The fork owner (repository transferred chandan0000001 ->
+  # chandanpersonal01 in Phase 26D). PR packaging runs do not
+  # download a fixture release (see packaging.yml): upstream's
+  # v0.13.1 assets are named zapfast-* and can never satisfy this
+  # fork's whatsappRust-* asset names. This repository is used
+  # only when a real fork version is passed for release packaging.
+  repository: chandanpersonal01/whatsappRust
   checksums: checksums.txt
   prereleases: true
 assets:
