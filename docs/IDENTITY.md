@@ -1,7 +1,7 @@
 # whatsappRust identity, isolation and branding audit
 
 whatsappRust is an independent fork of ZapFast, maintained by
-chandan0000001: <https://github.com/chandan0000001/whatsappRust>
+chandan0000001: <https://github.com/chandanpersonal01/whatsappRust>
 
 - Original project: ZapFast, <https://github.com/crmne/zapfast>
 - Original author: Carmine Paolino (@crmne), © 2026, MIT licence
@@ -27,7 +27,7 @@ dependency or cloud storage was added.
 | Flatpak id | `io.github.chandan0000001.whatsappRust` | `rocks.zapfast.ZapFast` |
 | Single-instance slot | `whatsapprust` (+ loopback port 47120) | `fastsapp` (port 47119) |
 | Keyring service | `io.github.chandan0000001.whatsappRust` | `rocks.zapfast.ZapFast` |
-| Update slug/repo | `whatsapprust` / `chandan0000001/whatsappRust` | `zapfast` / `crmne/zapfast` |
+| Update slug/repo | `whatsapprust` / `chandanpersonal01/whatsappRust` | `zapfast` / `crmne/zapfast` |
 | Env overrides | `WHATSAPPRUST_*` | `ZAPFAST_*` (test/debug only, not read for data paths) |
 
 ## Isolation

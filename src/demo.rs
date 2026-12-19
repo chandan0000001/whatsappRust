@@ -3384,7 +3384,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 use crate::updates::{DownloadState, Installation, Kind, Prepared};
                 app.update = Some(crate::updates::Release {
                     version: "99.0.0".to_owned(),
-                    url: "https://github.com/chandan0000001/whatsappRust/releases/latest"
+                    url: "https://github.com/chandanpersonal01/whatsappRust/releases/latest"
                         .to_owned(),
                     published_at: None,
                 });
@@ -27462,7 +27462,7 @@ mod tests {
         }
         let value_lefts = [
             left_of("Chandan"),
-            left_of("chandan0000001/whatsappRust"),
+            left_of("chandanpersonal01/whatsappRust"),
             left_of("@coder_chandan"),
             left_of("crmne/zapfast"),
             left_of(crate::identity::VERSION),

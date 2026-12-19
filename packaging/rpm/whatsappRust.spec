@@ -10,8 +10,8 @@ Version:        @VERSION@
 Release:        1%{?dist}
 Summary:        Fast native WhatsApp client
 License:        MIT
-URL:            https://github.com/chandan0000001/whatsappRust
-Source0:        https://github.com/chandan0000001/whatsappRust/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.tar.gz
+URL:            https://github.com/chandanpersonal01/whatsappRust
+Source0:        https://github.com/chandanpersonal01/whatsappRust/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.tar.gz
 
 # ring compiles its own C, and LTO objects in its archive leave the link
 # without ring_core_* symbols, as on Arch.
@@ -83,4 +83,4 @@ install -Dm755 contrib/omarchy/whatsappRust-theme %{buildroot}%{_datadir}/whatsa
 
 %changelog
 * @DATE@ Carmine Paolino <carmine@paolino.me> - @VERSION@-1
-- whatsappRust @VERSION@: https://github.com/chandan0000001/whatsappRust/releases/tag/v@VERSION@
+- whatsappRust @VERSION@: https://github.com/chandanpersonal01/whatsappRust/releases/tag/v@VERSION@

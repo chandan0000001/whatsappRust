@@ -8,7 +8,7 @@ upstream without disturbing the fork's independent identity or data.
 
 | Remote | URL | Push |
 |---|---|---|
-| `origin` | `https://github.com/chandan0000001/whatsappRust` | allowed |
+| `origin` | `https://github.com/chandanpersonal01/whatsappRust` | allowed |
 | `upstream` | `https://github.com/crmne/zapfast.git` | `no_push` (read-only) |
 
 Upstream tags live only under `refs/upstream/tags/*`; `refs/tags` stays
@@ -75,7 +75,7 @@ git -C .worktrees/upstream-<sha> merge upstream/main   # resolve by hand if need
 
 ## Future upstream update workflow
 
-Keep `upstream` pointed read-only (`push = no_push`) at `https://github.com/crmne/zapfast.git` and separate from `origin` (`https://github.com/chandan0000001/whatsappRust`).
+Keep `upstream` pointed read-only (`push = no_push`) at `https://github.com/crmne/zapfast.git` and separate from `origin` (`https://github.com/chandanpersonal01/whatsappRust`).
 
 1. **Fetch and inspect upstream releases**:
    ```sh
@@ -112,7 +112,7 @@ Keep `upstream` pointed read-only (`push = no_push`) at `https://github.com/crmn
 
 5. **Contributing general improvements back upstream**:
    - Branch from `upstream/main` (`git checkout -b upstream-pr/<topic> upstream/main`) so contributions stay free of whatsappRust branding, identity changes, personal links, validation reports, and unverified experimental features.
-   - Run full tests and `cargo fmt`/`clippy` on the `upstream-pr/*` branch, push to `origin` (`chandan0000001/whatsappRust`), and open a focused draft pull request against `crmne/zapfast` targeting one logical change at a time.
+   - Run full tests and `cargo fmt`/`clippy` on the `upstream-pr/*` branch, push to `origin` (`chandanpersonal01/whatsappRust`), and open a focused draft pull request against `crmne/zapfast` targeting one logical change at a time.
    - **Translation catalogs (`assets/i18n/`) stay out of upstream PRs.** The maintainer regenerates `POTFILES` and the catalogs on upstream `main`, so an `upstream-pr/*` branch must not carry catalog changes. Two fork-only entries are the known trap: `src/ui/about.rs` and `src/ui/chat_appearance.rs` exist only on the fork (both absent from `upstream/main`), and the fork legitimately lists them in `assets/i18n/POTFILES` because they call `gettext` and `tests/translation_sources.rs` requires every translating source to be listed. On an upstream contribution branch, drop those two lines (and the fork files) rather than letting them ride along, as happened in PR #1523 (commits `a49f858`, `1cce999`). Check with `git diff upstream/main...HEAD -- assets/i18n/` before opening any upstream PR; it must be empty.
 
 ## Tests

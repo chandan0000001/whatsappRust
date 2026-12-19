@@ -430,6 +430,6 @@ mod tests {
     #[test]
     fn attribution_uses_identity_constants() {
         assert_eq!(identity::TELEGRAM_URL, "https://t.me/coder_chandan");
-        assert_eq!(identity::REPOSITORY, "chandan0000001/whatsappRust");
+        assert_eq!(identity::REPOSITORY, "chandanpersonal01/whatsappRust");
     }
 }

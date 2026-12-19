@@ -214,7 +214,7 @@
 
             meta = {
               description = "Fast native WhatsApp client";
-              homepage = "https://github.com/chandan0000001/whatsappRust";
+              homepage = "https://github.com/chandanpersonal01/whatsappRust";
               license = with pkgs.lib.licenses; [ mit gpl2Only ];
               mainProgram = "whatsappRust";
               # The flake publishes only aarch64-darwin. Older nixpkgs, for

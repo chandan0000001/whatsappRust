@@ -22,7 +22,7 @@ pub const APP_ID: &str = "io.github.chandan0000001.whatsappRust";
 /// Maintainer handle, as shown in packaging metadata.
 pub const MAINTAINER: &str = "chandan0000001";
 /// GitHub repository (`owner/name`) for this fork's own releases.
-pub const REPOSITORY: &str = "chandan0000001/whatsappRust";
+pub const REPOSITORY: &str = "chandanpersonal01/whatsappRust";
 /// Single-instance slot name. Deliberately different from upstream's
 /// `fastsapp` slot so both apps can run side by side.
 pub const INSTANCE_NAME: &str = "whatsapprust";
@@ -42,7 +42,7 @@ pub const GITHUB_HANDLE: &str = "chandan0000001";
 /// Maintainer's GitHub profile. Opened only when the user clicks a link.
 pub const GITHUB_PROFILE_URL: &str = "https://github.com/chandan0000001";
 /// This fork's repository web URL.
-pub const REPOSITORY_URL: &str = "https://github.com/chandan0000001/whatsappRust";
+pub const REPOSITORY_URL: &str = "https://github.com/chandanpersonal01/whatsappRust";
 /// Maintainer's Telegram handle.
 pub const TELEGRAM_HANDLE: &str = "@coder_chandan";
 /// Maintainer's Telegram URL. Opened only when the user clicks a link.
@@ -61,7 +61,7 @@ pub const ORIGINAL_REPOSITORY_URL: &str = "https://github.com/crmne/zapfast";
 pub const LICENSE_NAME: &str = "MIT";
 /// Third-party notices in this repository.
 pub const THIRD_PARTY_NOTICES_URL: &str =
-    "https://github.com/chandan0000001/whatsappRust/blob/main/THIRD-PARTY-NOTICES.md";
+    "https://github.com/chandanpersonal01/whatsappRust/blob/main/THIRD-PARTY-NOTICES.md";
 /// Running application version, from the crate version at build time.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Integrated upstream revision at build time, embedded by `build.rs`
