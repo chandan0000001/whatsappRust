@@ -76,3 +76,40 @@ Step 4 is the point of no return for a public release and must remain a separate
 - No fork signing identities, Homebrew tap, AUR packages, hosted apt/dnf/pacman repositories or Flatpakbase submission exist yet. All external publishing remains disabled by configuration.
 - The built-in updater stays disabled (`UPDATES_ENABLED = false`) until a fork-signed release feed exists.
 - Approvals still required from the maintainer: (1) merge PR #1, (2) run the dry run and inspect artifacts, (3) create and push the `v0.22.1` tag. This phase executed none of the three.
+
+## 12. Final execution results (2026-12-19)
+
+- **PR #1 merged** into `integration/stable` as merge commit `bf7e438` after
+  maintainer approval, verified on the remote (owner
+  `chandanpersonal01`, state MERGED). The fix branch was not deleted.
+- **Default-branch push CI:** run `50452642322` (at `83e1159`) passed the
+  full matrix in 55m47s. The merge-commit push run `50446587875` was
+  cancelled by GitHub's concurrency rule when the next push superseded it,
+  not by a code failure. The `7e7f5a9` push run `50460505759` was still in
+  progress at writing time and is not claimed as passed.
+- **Release dry run 1** (`50446654217`): all builds and packaging passed;
+  all four platform jobs failed only at the new `SHA256SUMS` step
+  (`ls` exits 2 under `pipefail` when a glob type is absent). Fixed in
+  `83e1159` by using `find` with explicit name tests.
+- **Release dry run 2** (`50452664000`): Linux x2, Windows x2 and Flatpak
+  passed with checksum files; macOS failed at `hdiutil verify` with
+  "Resource temporarily unavailable" immediately after DMG creation.
+  Fixed in `7e7f5a9` by retrying DMG verification three times with backoff.
+- **Release dry run 3** (`50460507779`, success): every job passed
+  (`tag is on the default branch`, macOS universal app, all four platform
+  builds, Flatpak bundle). The `GitHub release` and `packaging` jobs were
+  **skipped**, exactly as designed: no release was created and nothing was
+  published externally.
+- **Artifacts downloaded and inspected locally from dry run 3:**
+  `SHA256SUMS` re-verified with `sha256sum -c` for Linux x86_64, Linux
+  ARM64, Windows x64, Windows ARM64 and the macOS DMG, all OK. The Linux
+  x86_64 binary extracted from its tarball prints `whatsappRust 0.22.1`.
+  The DMG (74 MB, sha256
+  `831507a4e0f4c42c78269e48304458051634d6b57afa6f2855d259a68cc27373`)
+  contains `whatsappRust.app` with the 136 MB universal binary,
+  `Info.plist`, `whatsappRust.icns` and both notification sounds, listed
+  with `7z`. Flatpak artifact is the correctly named
+  `whatsappRust-v0.22.1-x86_64.flatpak` bundle.
+- **Not done, by instruction:** no tag was created, no GitHub Release was
+  published, and no external package destination was enabled. The exact
+  maintainer commands in section E remain the gate for the real release.
