@@ -90,7 +90,21 @@ fn inspect_staged_file(
     path: &std::path::Path,
     documents: bool,
     locale: crate::i18n::Locale,
+    // Already-known sniff result for this exact path, when the
+    // caller sniffed off-thread (the picked-file flow) or
+    // synchronously (tests). Building the meta from it directly
+    // avoids a worker-thread round-trip whose completion timing
+    // otherwise races the first frames that draw review controls.
+    known_sniffed: Option<Option<crate::upload_limits::SniffedMedia>>,
 ) -> Option<StagedMeta> {
+    if let Some(sniffed) = known_sniffed {
+        return Some(build_staged_meta_with(
+            path,
+            documents,
+            locale,
+            sniffed,
+        ));
+    }
     let key = egui::Id::unique(("attachment-review-inspect", id));
     let current = ctx.data(|data| data.get_temp::<StagedInspect>(key));
     if let Some(current) =
@@ -132,8 +146,21 @@ fn build_staged_meta(
     documents: bool,
     locale: crate::i18n::Locale,
 ) -> StagedMeta {
+    build_staged_meta_with(
+        path,
+        documents,
+        locale,
+        crate::upload_limits::sniff_media_file(path),
+    )
+}
+
+fn build_staged_meta_with(
+    path: &std::path::Path,
+    documents: bool,
+    locale: crate::i18n::Locale,
+    sniffed: Option<crate::upload_limits::SniffedMedia>,
+) -> StagedMeta {
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let sniffed = crate::upload_limits::sniff_media_file(path);
     let is_static_picture = matches!(
         sniffed,
         Some(crate::upload_limits::SniffedMedia::Image { .. })
@@ -289,7 +316,12 @@ fn image(
             Some(egui::Image::from_texture(handle))
         }
         Pending::File(path) => {
-            let meta = inspect_staged_file(ui.ctx(), staged.id, path, false, locale);
+            let known = staged
+                .sniffed
+                .as_ref()
+                .filter(|(known_path, _)| known_path == path)
+                .map(|(_, result)| result.clone());
+            let meta = inspect_staged_file(ui.ctx(), staged.id, path, false, locale, known);
             match meta.as_ref().map(|m| &m.kind) {
                 Some(StagedKind::Image) => Some(widgets::file_image(ui, path)),
                 _ => None,
@@ -533,7 +565,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let key = staged_video_key(item.id);
         let meta = match &item.item {
             Pending::File(path) | Pending::Document(path) => {
-                inspect_staged_file(ui.ctx(), item.id, path, is_doc, locale)
+                let known = item
+                    .sniffed
+                    .as_ref()
+                    .filter(|(known_path, _)| known_path == path)
+                    .map(|(_, result)| result.clone());
+                inspect_staged_file(ui.ctx(), item.id, path, is_doc, locale, known)
             }
             Pending::Picture { .. } => None,
         };
