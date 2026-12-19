@@ -38,7 +38,7 @@
     <control>keyboard</control>
   </supports>
   <releases>
-    <release version="0.22.1" date="2026-12-13">
+    <release version="0.22.1" date="2026-12-19">
       <url>https://github.com/chandanpersonal01/whatsappRust/releases/tag/v0.22.1</url>
     </release>
     <release version="0.22.0" date="2026-12-09">
