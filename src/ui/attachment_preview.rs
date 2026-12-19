@@ -98,12 +98,7 @@ fn inspect_staged_file(
     known_sniffed: Option<Option<crate::upload_limits::SniffedMedia>>,
 ) -> Option<StagedMeta> {
     if let Some(sniffed) = known_sniffed {
-        return Some(build_staged_meta_with(
-            path,
-            documents,
-            locale,
-            sniffed,
-        ));
+        return Some(build_staged_meta_with(path, documents, locale, sniffed));
     }
     let key = egui::Id::unique(("attachment-review-inspect", id));
     let current = ctx.data(|data| data.get_temp::<StagedInspect>(key));
@@ -493,7 +488,12 @@ fn tile(
             .corner_radius(4.0)
             .paint_at(ui, rect.shrink(4.0));
     } else if let Pending::File(path) = &item.item {
-        let meta = inspect_staged_file(ui.ctx(), item.id, path, false, locale);
+        let known = item
+            .sniffed
+            .as_ref()
+            .filter(|(known_path, _)| known_path == path)
+            .map(|(_, result)| result.clone());
+        let meta = inspect_staged_file(ui.ctx(), item.id, path, false, locale, known);
         match meta.as_ref().map(|meta| &meta.kind) {
             Some(StagedKind::Video { poster, .. }) => {
                 if let Some(tex) = poster_texture(ui, item.id, poster.as_ref()) {
