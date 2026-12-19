@@ -130,7 +130,10 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     container: debian:12
-    timeout-minutes: 45
+    # 45 minutes timed out mid-compile in dispatch run 50430005700
+    # on a contended runner (annotation: exceeded maximum execution
+    # time); the same job passed in 13-18 minutes when uncontended.
+    timeout-minutes: 90
     steps:
       - name: GUI build dependencies
         run: |
