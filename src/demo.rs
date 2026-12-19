@@ -15050,11 +15050,22 @@ mod tests {
 
     /// Activate a named review control through real pointer events.
     fn click_review_button(app: &mut App, ctx: &egui::Context, label: &str) {
-        let at = accessible_nodes(app, ctx, Vec::new())
-            .into_iter()
-            .find(|(text, role, _)| text == label && *role == egui::accesskit::Role::Button)
-            .unwrap_or_else(|| panic!("missing {label}"))
-            .2;
+        // Controls such as "Edit picture" appear only once the staged
+        // file's inspection thread reports a static picture (see
+        // attachment_preview::inspect_staged_file). On a slow runner
+        // that takes more frames than a single probe, so keep
+        // rendering frames (bounded) until the control is drawn.
+        let mut at = None;
+        for _ in 0..120 {
+            at = accessible_nodes(app, ctx, Vec::new())
+                .into_iter()
+                .find(|(text, role, _)| text == label && *role == egui::accesskit::Role::Button)
+                .map(|(_, _, centre)| centre);
+            if at.is_some() {
+                break;
+            }
+        }
+        let at = at.unwrap_or_else(|| panic!("missing {label}"));
         frame_sized(app, ctx, 780.0, vec![egui::Event::PointerMoved(at)]);
         for pressed in [true, false] {
             frame_sized(
