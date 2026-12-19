@@ -26,5 +26,17 @@ Dir.mktmpdir("whatsappRust-dmg-") do |directory|
     system("df", "-h", Dir.tmpdir, File.dirname(File.expand_path(output)))
     abort "DMG creation failed"
   end
-  abort "DMG verification failed" unless system("hdiutil", "verify", output)
+  # hdiutil verify can race the diskimages helper right after
+  # creation ("Resource temporarily unavailable", dry run
+  # 50452664000); the same DMG verified on a rerun. Retry briefly
+  # instead of failing the whole packaging job on that race.
+  verified = 3.times.any? do |attempt|
+    if system("hdiutil", "verify", output)
+      true
+    else
+      sleep(5 * (attempt + 1)) if attempt < 2
+      false
+    end
+  end
+  abort "DMG verification failed" unless verified
 end
