@@ -160,3 +160,53 @@ Next providers prepared in the repository instead, both free for open-source pro
 
 Both files parse as YAML. Neither has run anywhere yet: they need the maintainer to sign in at `appveyor.com` and `cirrus-ci.com` with GitHub and enable this repository, after which the first runs will confirm or correct details such as exact image availability. Until those runs pass, Windows and macOS build and packaging remain **unverified**, and runtime on those platforms remains unverified regardless of compilation.
 
+## 11. Addendum: ownership transferred, real CI results (2026-12-18)
+
+The repository was transferred from `chandan0000001/whatsappRust` to the
+`chandanpersonal01` organization (created by the maintainer from the original
+account; transfer accepted there, PR #1 and all branches migrated, verified
+via API: owner `chandanpersonal01`, public). Billing evidence from the
+original account showed $0 owed and no paid subscriptions, so the earlier
+"account locked due to a billing issue" annotation was not a debt. Under the
+organization, jobs execute normally.
+
+Fixes sent to PR #1 (`fix/security-and-data-integrity`, commits `e1d78f0`,
+`a917dd9`, `f059a4a`):
+
+- `paths` test: XDG assertions gated to `cfg(all(unix, not(target_os =
+  "macos")))`, matching `is_isolated_profile_from`. This one test was the
+  only failure on macOS and Nix-Darwin, and one of three on Windows.
+- Windows `focus_trace` cropper tests: `focus_stop` now waits (bounded,
+  120 frames) until the staged-file inspection thread has drawn the Edit
+  control, instead of assuming 3 settle frames suffice on a slow runner.
+- Packaging PR fixture: the shared packaging workflow downloaded upstream's
+  v0.13.1 assets (`zapfast-*`), which can never match this fork's
+  `whatsappRust-*` asset names (404). PR and push runs now pass no version
+  (configuration validation only; Windows installer and user installer jobs
+  still run for real), installation/AppImage jobs are gated on an explicit
+  version, and `release.repository` is the fork owner
+  `chandanpersonal01/whatsappRust` for future real releases.
+- Removed dead AppVeyor, Cirrus and GitLab configs (AppVeyor: four runs died
+  at its hard 60-minute quota mid-compile; Cirrus: unreachable from India;
+  GitLab: credit-card identity verification, which the maintainer cannot
+  provide).
+
+Verified results (GitHub hosted runners, organization owner):
+
+| Run | Jobs | Result |
+|---|---|---|
+| PR CI 50355912459 | quality, advisories, ubuntu tests, Nix x86_64-linux | **All passed** |
+| PR Packaging 50355913709 | Windows installer (WiX MSI build plus install/update/uninstall test), user installer, configuration | **All passed** |
+| PR Flatpak 50355912465 | source manifest build | **Passed** |
+| PR Policy 50355912460 | policy check | **Passed** |
+| Dispatch CI 50354379467 (`a917dd9`) | quality, advisories, Debian 12 compile, Windows ARM64 compile, Ubuntu tests, **Windows tests (41m23s, paths and focus fixes included)**, Nix x86_64-linux, Nix aarch64-linux | **All passed** |
+| Dispatch CI 50354379467 | macOS tests, Nix aarch64-darwin | **Not executed**: "job was not acquired by Runner of type hosted" (macOS runner capacity). Their previous completed runs (50233625839) failed only the now-fixed paths test; a failed-jobs rerun was started to obtain clean macOS execution. |
+
+Classification after this addendum: Linux build and tests verified on hosted
+Ubuntu, Debian 12, Nix Linux (x86_64 and aarch64) and Flatpak. Windows build
+verified (tests, ARM64 compile, MSI packaging and installer behaviour on
+`windows-latest`). macOS execution verified in run 50233625839 except the
+paths test fixed since; clean macOS pass pending the rerun above. Runtime on
+Windows and macOS (GUI, camera, microphone, D-Bus, screen sharing) remains
+unverified by compilation alone.
+
