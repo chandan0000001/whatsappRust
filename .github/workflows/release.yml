@@ -359,12 +359,18 @@ jobs:
 
   publish:
     name: GitHub release
-    # Dry runs stop at uploaded Actions artifacts: no release, no
-    # signing of the update manifest, no external publishing.
+    # Dry runs stop at uploaded Actions artifacts: no release and
+    # no external publishing. There is deliberately no signing
+    # step here (Phase 27K): the in-app updater is disabled by
+    # policy until a fork-owned, reviewed mechanism exists, so no
+    # private signing key is required to publish, and nothing is
+    # signed or claimed as signed by this job. Integrity comes
+    # from the checksum manifest generated below, the per-package
+    # attestations in the build jobs, and the optional platform
+    # code signing in those jobs when credentials are configured.
     if: github.event_name != 'workflow_dispatch'
     needs: [build, macos, flatpak]
     runs-on: ubuntu-latest
-    environment: release-signing
     permissions:
       contents: write
     steps:
@@ -375,17 +381,14 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - uses: ruby/setup-ruby@a0102e0972be65f351c307e2d64b9314a57c8073 # v1
-        with:
-          ruby-version: '4.0'
-      - name: Sign update manifest
-        uses: crmne/native-packages/.github/actions/sign-release@76cc4b13f7d7cb02bfe69d520b90623bfe9c1f51 # v0.16.1
-        with:
-          directory: dist
-          public-key: assets/update-public-key.hex
-          key-env: ZAPFAST_UPDATE_SIGNING_KEY
-        env:
-          ZAPFAST_UPDATE_SIGNING_KEY: ${{ secrets.ZAPFAST_UPDATE_SIGNING_KEY }}
+      - name: Generate release checksums
+        run: |
+          cd dist
+          rm -f SHA256SUMS checksums.txt
+          find . -maxdepth 1 -type f ! -name checksums.txt ! -name SHA256SUMS ! -name checksums.txt.tmp -print0 | sort -z | xargs -0 sha256sum > checksums.txt.tmp
+          mv checksums.txt.tmp checksums.txt
+          cp checksums.txt SHA256SUMS
+          cat checksums.txt
       # Publish the reviewed notes committed before the tag, never a
       # generated summary. A stable tag without them stops here; a
       # prerelease without them gets a short placeholder.
