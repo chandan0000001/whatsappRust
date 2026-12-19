@@ -1,11 +1,12 @@
 name: Docs
 
 # The stable site at / is built from the newest release tag and /next/
-# from main (jekyll_vitepress.versions in docs/_config.yml), so a release
-# tag deploys too. Path filters do not apply to tag pushes.
+# from the default branch (jekyll_vitepress.versions in
+# docs/_config.yml), so a release tag deploys too. Path filters do
+# not apply to tag pushes.
 on:
   push:
-    branches: [main]
+    branches: [main, integration/stable]
     tags: ['v*']
     paths:
       - docs/**
@@ -26,8 +27,90 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The shared publisher's configure-pages step fails with
+  # "Get Pages site failed: Not Found" when GitHub Pages was never
+  # enabled on this repository (first seen in tag run 50468706971).
+  # Detect that first through the API: when Pages exists, deploy
+  # through the shared workflow exactly as before; when it does
+  # not, build the same site, upload it as a workflow artifact for
+  # validation, and say so plainly instead of failing.
+  pages-check:
+    name: check GitHub Pages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      enabled: ${{ steps.pages.outputs.enabled }}
+    steps:
+      - id: pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api "repos/${{ github.repository }}/pages" --silent >/dev/null 2>&1; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::GitHub Pages is not enabled for this repository; docs will be built and uploaded as an artifact without deploying. Enable Pages in repository settings to publish the site."
+          fi
+
   # Builds with JEKYLL_ENV=production, which turns on analytics
   # (docs/_includes/jekyll_vitepress/head_end.html), so a local
   # `jekyll serve` does not report visits.
   docs:
+    if: needs.pages-check.outputs.enabled == 'true'
+    needs: pages-check
     uses: crmne/jekyll-vitepress-theme/.github/workflows/publish-docs.yml@v1
+
+  # Same content build as the shared publisher (same Ruby setup,
+  # same jekyll-vitepress command, empty base path because there
+  # is no Pages site to serve from), minus configure-pages and
+  # deploy. Uploading the built site keeps the full validation
+  # signal without pretending a deployment happened.
+  docs-build-only:
+    name: build docs (Pages disabled)
+    if: needs.pages-check.outputs.enabled != 'true'
+    needs: pages-check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+      - name: Set up Ruby for the docs
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.0'
+          bundler-cache: true
+          working-directory: docs
+      - name: Build docs
+        working-directory: docs
+        env:
+          JEKYLL_ENV: production
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bundle exec jekyll-vitepress build --baseurl "" --destination _site
+      - name: Check for IndexNow
+        id: indexnow
+        run: |
+          if [ -f .github/scripts/indexnow.rb ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Plan IndexNow submission
+        if: steps.indexnow.outputs.enabled == 'true'
+        env:
+          SITE: docs/_site
+        run: ruby .github/scripts/indexnow.rb plan "$SITE" "$RUNNER_TEMP/indexnow.json"
+      - uses: actions/upload-artifact@v7
+        if: steps.indexnow.outputs.enabled == 'true'
+        with:
+          name: indexnow
+          path: ${{ runner.temp }}/indexnow.json
+          retention-days: 1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: docs-site
+          path: docs/_site
+          retention-days: 7

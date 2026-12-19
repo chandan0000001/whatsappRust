@@ -280,17 +280,26 @@ jobs:
             --output "$RUNNER_TEMP/macos-packages"
           cp "$RUNNER_TEMP/macos-packages/packages/macos-universal/dmg/"*.dmg dist/
 
-      - name: Verify the notarized release app
-        if: github.event_name != 'workflow_dispatch'
-        run: bash packaging/macos/verify.sh "dist/whatsappRust-${RELEASE_TAG}-macos-universal.dmg"
-      # verify.sh stapler-validates against Apple; a dry run has no
-      # notarization ticket to check, so it verifies the bundle
-      # structure itself instead of skipping verification entirely.
-      - name: Verify the dry-run app bundle
-        if: github.event_name == 'workflow_dispatch'
+      # Two explicit modes, chosen by credential presence, never by
+      # event: complete Apple credentials mean signed mode (full
+      # stapler/Gatekeeper verification via verify.sh, and the
+      # publish job only runs after it passes); anything less means
+      # unsigned mode (structural verification only, artifact is
+      # labelled unsigned and never claimed as notarized). This
+      # replaces the old tag-only verify.sh call, which failed the
+      # first real release (50468707139, exit 65: no staple ticket)
+      # simply because no credentials were configured.
+      - name: Verify release app (signed or unsigned mode)
         run: |
-          test -f "dist/whatsappRust-${RELEASE_TAG}-macos-universal.dmg"
-          hdiutil verify "dist/whatsappRust-${RELEASE_TAG}-macos-universal.dmg"
+          if [ -n "$APPLE_CERTIFICATE_P12" ] && [ -n "$APPLE_ID" ] && [ -n "$APPLE_TEAM_ID" ] && [ -n "$APPLE_APP_PASSWORD" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "Signed mode: Apple credentials present, running full notarization verification."
+            bash packaging/macos/verify.sh "dist/whatsappRust-${RELEASE_TAG}-macos-universal.dmg"
+          else
+            echo "::warning::Unsigned mode: Apple signing credentials are not configured. Verifying DMG and bundle integrity only; this artifact is NOT notarized."
+            bash packaging/macos/verify-unsigned.sh "dist/whatsappRust-${RELEASE_TAG}-macos-universal.dmg" "${RELEASE_TAG#v}"
+          fi
+      - name: Write SHA256SUMS
+        run: |
           (cd dist && shasum -a 256 whatsappRust-${RELEASE_TAG}-macos-universal.dmg > SHA256SUMS)
           cat dist/SHA256SUMS
 
