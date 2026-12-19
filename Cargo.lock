@@ -8530,8 +8530,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "whatsapprust"
-version = "0.22.1"
+0.22.2"
 dependencies = [
  "aes 0.9.3",
  "anyhow",
