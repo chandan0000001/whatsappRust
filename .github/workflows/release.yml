@@ -201,7 +201,7 @@ jobs:
         shell: bash
         run: |
           cd dist
-          ls *.tar.gz *.zip *.msi 2>/dev/null | sort | xargs sha256sum > SHA256SUMS
+          find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.msi' \) -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
           cat SHA256SUMS
       - name: Attest release packages
         uses: crmne/native-packages/.github/actions/attest@76cc4b13f7d7cb02bfe69d520b90623bfe9c1f51 # v0.16.1
