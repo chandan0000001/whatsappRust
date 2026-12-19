@@ -7257,12 +7257,24 @@ mod screen_share_tests {
             Instant::now(),
             &bgrx_hd,
         );
-        let second = recv_screen_au(&pipe.line.rx, Duration::from_secs(3));
-        assert!(second.timestamp >= first.timestamp);
-        let frame = dec
-            .decode(&second.data)
-            .expect("decode resized AU")
-            .expect("resized AU must produce decoded picture");
+        // The capture thread may legitimately encode one more frame
+        // at the old size before it picks up the resized slot (seen
+        // on a loaded macOS runner, run 50473789499). Keep receiving
+        // until the resized picture arrives, timestamps monotonic
+        // throughout, instead of assuming the very next AU is it.
+        let mut resized = None;
+        for _ in 0..10 {
+            let au = recv_screen_au(&pipe.line.rx, Duration::from_secs(3));
+            assert!(au.timestamp >= first.timestamp);
+            if let Some(picture) = dec.decode(&au.data).expect("decode resized AU") {
+                use openh264::formats::YUVSource;
+                if picture.dimensions() == (640, 360) {
+                    resized = Some(picture);
+                    break;
+                }
+            }
+        }
+        let frame = resized.expect("resized AU must produce decoded picture");
         {
             use openh264::formats::YUVSource;
             assert_eq!(frame.dimensions(), (640, 360));

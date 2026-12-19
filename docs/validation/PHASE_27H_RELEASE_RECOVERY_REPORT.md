@@ -48,3 +48,17 @@ One subsequent default-branch push CI run (`50473789499` at `9b7ad51`, no Rust c
 - Signed/notarized macOS releases still require the full Apple credential set in repository secrets; until then every macOS artifact is honestly labelled unsigned.
 - GitHub Pages remains disabled; enabling it in repository settings switches docs back to the shared publisher automatically via the new check.
 - Approvals still required: (1) accept the macOS push-CI flake investigation outcome when its log lands, (2) approve any rerun of the tag workflow (which would publish), (3) approve any actual release tagging beyond the existing `v0.22.1`.
+
+### Addendum: macOS push-CI failure resolved
+
+The default-branch push CI run `50473789499` at `9b7ad51` (no Rust code
+changes from the passing dispatch runs) failed only its macOS
+all-features step: `screen_capture_encodes_annex_b_handles_resize_and_keeps_line_monotonic`
+panicked at `src/calls.rs` expecting the very next AU after a resolution
+change to decode at 640x360. Root cause: the capture thread can
+legitimately emit one more old-size frame before picking up the resized
+slot, which happens under load on the macOS runner. The test now keeps
+receiving frames (bounded) until the resized picture arrives, checking
+monotonic timestamps throughout. A fresh full-matrix dispatch at that fix
+is the verification vehicle; its result must be confirmed from the run
+page, not assumed.
