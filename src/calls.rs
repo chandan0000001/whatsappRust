@@ -7262,23 +7262,22 @@ mod screen_share_tests {
         // on a loaded macOS runner, run 50473789499). Keep receiving
         // until the resized picture arrives, timestamps monotonic
         // throughout, instead of assuming the very next AU is it.
-        let mut resized = None;
+        // The decoded picture borrows the decoder, so it cannot be
+        // held across the next decode call: record only whether the
+        // new size arrived, and let each picture drop before looping.
+        let mut resized = false;
         for _ in 0..10 {
             let au = recv_screen_au(&pipe.line.rx, Duration::from_secs(3));
             assert!(au.timestamp >= first.timestamp);
             if let Some(picture) = dec.decode(&au.data).expect("decode resized AU") {
                 use openh264::formats::YUVSource;
-                if picture.dimensions() == (640, 360) {
-                    resized = Some(picture);
-                    break;
-                }
+                resized = picture.dimensions() == (640, 360);
+            }
+            if resized {
+                break;
             }
         }
-        let frame = resized.expect("resized AU must produce decoded picture");
-        {
-            use openh264::formats::YUVSource;
-            assert_eq!(frame.dimensions(), (640, 360));
-        }
+        assert!(resized, "resized AU must produce decoded picture");
 
         pipe.stop_screen();
         assert!(!pipe.screen_running());
