@@ -4,7 +4,7 @@
 - **Code Commit**: `db8384a` (*feat(calls): add native Wayland group screen sharing and inbound desktop fit*)
 - **Upstream Base**: `1926cd8` (`crmne/zapfast`)
 - **Pinned `whatsapp-rust`**: `8d17998` (`oxidezap/whatsapp-rust`; checked against upstream `HEAD` `56b2054`)
-- **Build Artifact**: `/home/chandan/Desktop/whatsappRust/target/release/whatsappRust` (`86,895,040` bytes / ~`82.87 MiB`, non-demo release build)
+- **Build Artifact**: `target/release/whatsappRust` (`86,895,040` bytes / ~`82.87 MiB`, non-demo release build)
 
 ---
 
@@ -112,7 +112,7 @@ Measured in release mode on 12 logical cores (`1920x1080` 60 Hz BGRx synthetic d
 - **20 start/stop cycles (`BENCH_CYCLES`)**: `before_rss = 107,188 KiB`, `after_rss = 110,964 KiB` (`before_pd = 102,364 KiB`, `after_pd = 106,140 KiB`), confirming clean thread/encoder/buffer teardown without cumulative leaks.
 
 ### Idle / Hidden Soak Test (No Active Call or Capture, Non-Demo Release Binary)
-Measured on `/home/chandan/Desktop/whatsappRust/target/release/whatsappRust --start-hidden` against disposable temp profile `/tmp/whatsappRust-phase22-soak` with zero concurrent builds (60s steady window after 5s startup):
+Measured on `target/release/whatsappRust --start-hidden` against disposable temp profile `/tmp/whatsappRust-phase22-soak` with zero concurrent builds (60s steady window after 5s startup):
 - **CPU**: `ticks = 2` (`CLK_TCK = 100`), **`0.0333%` of 1 core / `0.0028%` total capacity**
 - **Memory**: Start `Rss: 57,060 KiB / Pss: 52,215 KiB / Private_Dirty: 11,120 KiB` -> End `Rss: 57,372 KiB / Pss: 52,528 KiB / Private_Dirty: 11,112 KiB`
 
@@ -144,7 +144,7 @@ Verified `src/backend/local_gif.rs` (`MAX_SOURCE_SIDE = 4096`, `MAX_SOURCE_PIXEL
 ## 10. Maintainer Launch Command & Live Verification Checklist
 
 ```sh
-cd /home/chandan/Desktop/whatsappRust
+# Run from the repository root
 scripts/run-test-profile.sh
 ```
 

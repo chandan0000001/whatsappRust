@@ -4,7 +4,7 @@
 - **Code Commit**: `8f83b3c` (*Add native local GIF conversion and inline playback integration*)
 - **Upstream Base**: `1926cd8` (`crmne/zapfast`)
 - **Pinned `whatsapp-rust`**: `8d17998`
-- **Build Artifact**: `/home/chandan/Desktop/whatsappRust/target/release/whatsappRust` (non-demo release binary rebuilt at final tip commit)
+- **Build Artifact**: `target/release/whatsappRust` (non-demo release binary rebuilt at final tip commit)
 
 ---
 
@@ -35,14 +35,14 @@ Every building block required to convert a local `.gif` into a WhatsApp-compatib
 
 ### Exact Source Locations
 
-- Streaming converter & limits: [src/backend/local_gif.rs](file:///home/chandan/Desktop/whatsappRust/src/backend/local_gif.rs)
-- Commands & events: `PickLocalGif`, `LocalGifPicked`, `SendLocalGif`, `CancelProvisional` in [src/backend.rs](file:///home/chandan/Desktop/whatsappRust/src/backend.rs)
-- Provisional payload & UI actions: `ProvisionalPayload::LocalGif`, `Action::PickLocalGif`, `Action::SendLocalGif` in [src/model.rs](file:///home/chandan/Desktop/whatsappRust/src/model.rs)
-- Async pipeline, content sniffing in `prepare_media`, localized error mapping, and `Drop` cancellation: [src/backend/worker.rs](file:///home/chandan/Desktop/whatsappRust/src/backend/worker.rs)
-- Blocked contact gating: [src/backend/worker/blocking.rs](file:///home/chandan/Desktop/whatsappRust/src/backend/worker/blocking.rs)
-- Entry points, optimistic lifecycle routing, & draft preservation: `queue_provisional_local_gif`, `send_pending`, `retry_provisional`, `dismiss_provisional`, `forget_chat`, `handle_chat_cleared` in [src/app.rs](file:///home/chandan/Desktop/whatsappRust/src/app.rs)
-- GIF picker UI (`Open local GIF` button + preparation spinner, functional without a GIPHY key): [src/ui/picker.rs](file:///home/chandan/Desktop/whatsappRust/src/ui/picker.rs)
-- Cropper exclusion for staged `.gif` attachments (preventing loss of animation to JPEG): `editable` in [src/ui/attachment_preview.rs](file:///home/chandan/Desktop/whatsappRust/src/ui/attachment_preview.rs)
+- Streaming converter & limits: [src/backend/local_gif.rs](../../src/backend/local_gif.rs)
+- Commands & events: `PickLocalGif`, `LocalGifPicked`, `SendLocalGif`, `CancelProvisional` in [src/backend.rs](../../src/backend.rs)
+- Provisional payload & UI actions: `ProvisionalPayload::LocalGif`, `Action::PickLocalGif`, `Action::SendLocalGif` in [src/model.rs](../../src/model.rs)
+- Async pipeline, content sniffing in `prepare_media`, localized error mapping, and `Drop` cancellation: [src/backend/worker.rs](../../src/backend/worker.rs)
+- Blocked contact gating: [src/backend/worker/blocking.rs](../../src/backend/worker/blocking.rs)
+- Entry points, optimistic lifecycle routing, & draft preservation: `queue_provisional_local_gif`, `send_pending`, `retry_provisional`, `dismiss_provisional`, `forget_chat`, `handle_chat_cleared` in [src/app.rs](../../src/app.rs)
+- GIF picker UI (`Open local GIF` button + preparation spinner, functional without a GIPHY key): [src/ui/picker.rs](../../src/ui/picker.rs)
+- Cropper exclusion for staged `.gif` attachments (preventing loss of animation to JPEG): `editable` in [src/ui/attachment_preview.rs](../../src/ui/attachment_preview.rs)
 
 ---
 
@@ -138,7 +138,7 @@ Screenshots and recording are stored outside `docs/` (CI compliance with `.githu
 Existing isolated test profile `~/.local/share/whatsappRust-test-profile/default/` is untouched and no prior `whatsappRust` process is active. Launch with:
 
 ```sh
-cd /home/chandan/Desktop/whatsappRust
+# Run from the repository root
 scripts/run-test-profile.sh
 ```
 
@@ -146,7 +146,7 @@ Monitor in a second terminal:
 
 ```sh
 PID=$(pgrep -n -x whatsappRust)
-/home/chandan/Desktop/whatsappRust/scripts/monitor-resources.sh "$PID" 5 0 ~/.cache/monitor-phase21.csv \
+scripts/monitor-resources.sh "$PID" 5 0 ~/.cache/monitor-phase21.csv \
   ~/.local/share/whatsappRust-test-profile/default/state
 ```
 

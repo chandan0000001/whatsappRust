@@ -8,7 +8,7 @@ upstream without disturbing the fork's independent identity or data.
 
 | Remote | URL | Push |
 |---|---|---|
-| `origin` | `https://github.com/chandan0000001/whatsappRust` | allowed |
+| `origin` | `https://github.com/chandanpersonal01/whatsappRust` | allowed |
 | `upstream` | `https://github.com/crmne/zapfast.git` | `no_push` (read-only) |
 
 Upstream tags live only under `refs/upstream/tags/*`; `refs/tags` stays
@@ -36,7 +36,7 @@ scripts/upstream-sync.sh preview <ref>   # no-change diffstat/risk report for a 
 scripts/upstream-sync.sh prepare <ref>   # isolated .worktrees/ worktree on sync/upstream-<sha>
 scripts/upstream-sync.sh validate        # cargo fmt/clippy/test inside the worktree
 scripts/upstream-sync.sh report          # markdown report (default upstream-sync-report.md)
-scripts/upstream-sync.sh abort           # remove prepared worktree + sync branch
+scripts/upstream-sync.sh abort [--discard] # remove prepared worktree + sync branch
 scripts/upstream-sync.sh record <commit> # after YOU merged into develop: record integrated commit
 ```
 
@@ -75,7 +75,7 @@ git -C .worktrees/upstream-<sha> merge upstream/main   # resolve by hand if need
 
 ## Future upstream update workflow
 
-Keep `upstream` pointed read-only (`push = no_push`) at `https://github.com/crmne/zapfast.git` and separate from `origin` (`https://github.com/chandan0000001/whatsappRust`).
+Keep `upstream` pointed read-only (`push = no_push`) at `https://github.com/crmne/zapfast.git` and separate from `origin` (`https://github.com/chandanpersonal01/whatsappRust`).
 
 1. **Fetch and inspect upstream releases**:
    ```sh
@@ -91,7 +91,8 @@ Keep `upstream` pointed read-only (`push = no_push`) at `https://github.com/crmn
    ```
    This creates an isolated `.worktrees/upstream-<sha>` worktree on `sync/upstream-<sha>` without touching `integration/stable`, `main`, or `develop`.
 
-3. **Resolve conflicts while preserving fork-specific changes**:
+- **Resolve conflicts and commit in the prepared worktree**:
+   - Edit conflict resolutions in `.worktrees/upstream-<sha>` and **commit the merge resolution there** (`git -C .worktrees/upstream-<sha> commit`) before validating or merging `sync/upstream-<sha>`.
    - Keep `src/identity.rs`, XDG/keyring isolation (`adopt_previous_names()` no-op), fork attribution, `UPDATES_ENABLED` policy, and packaging IDs intact.
    - Check whether upstream has incorporated any fixes previously carried in whatsappRust (for example active-call navigation, upload limits, or video attachment previews) and drop redundant fork hunks cleanly.
    - Keep `Cargo.toml` and `Cargo.lock` compliant with `.github/scripts/check-dependency-sources.py`.
@@ -103,15 +104,16 @@ Keep `upstream` pointed read-only (`push = no_push`) at `https://github.com/crmn
    python3 .github/scripts/check-review-evidence.py
    cargo build --release --locked
    ```
-   Review the diff (`scripts/upstream-sync.sh report`), merge the validated `sync/*` branch into your working integration branch, then record the integrated upstream commit:
+   Review the committed diff on the `sync/*` branch (`scripts/upstream-sync.sh report`), merge the validated `sync/*` branch (never an uncommitted resolution) into your working integration branch, then record the integrated upstream commit:
    ```sh
    scripts/upstream-sync.sh record <upstream-commit>
-   scripts/upstream-sync.sh abort   # removes only the temporary sync worktree/branch
+   scripts/upstream-sync.sh abort   # removes clean temporary sync worktree/branch (use --discard for dirty edits)
    ```
 
 5. **Contributing general improvements back upstream**:
    - Branch from `upstream/main` (`git checkout -b upstream-pr/<topic> upstream/main`) so contributions stay free of whatsappRust branding, identity changes, personal links, validation reports, and unverified experimental features.
-   - Run full tests and `cargo fmt`/`clippy` on the `upstream-pr/*` branch, push to `origin` (`chandan0000001/whatsappRust`), and open a focused draft pull request against `crmne/zapfast` targeting one logical change at a time.
+   - Run full tests and `cargo fmt`/`clippy` on the `upstream-pr/*` branch, push to `origin` (`chandanpersonal01/whatsappRust`), and open a focused draft pull request against `crmne/zapfast` targeting one logical change at a time.
+   - **Translation catalogs (`assets/i18n/`) stay out of upstream PRs.** The maintainer regenerates `POTFILES` and the catalogs on upstream `main`, so an `upstream-pr/*` branch must not carry catalog changes. Two fork-only entries are the known trap: `src/ui/about.rs` and `src/ui/chat_appearance.rs` exist only on the fork (both absent from `upstream/main`), and the fork legitimately lists them in `assets/i18n/POTFILES` because they call `gettext` and `tests/translation_sources.rs` requires every translating source to be listed. On an upstream contribution branch, drop those two lines (and the fork files) rather than letting them ride along, as happened in PR #1523 (commits `a49f858`, `1cce999`). Check with `git diff upstream/main...HEAD -- assets/i18n/` before opening any upstream PR; it must be empty.
 
 ## Tests
 

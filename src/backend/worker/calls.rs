@@ -648,7 +648,18 @@ impl Worker {
         }
     }
 
-    pub(super) async fn accept_video_upgrade(&mut self) {
+    pub(super) async fn accept_video_upgrade(&mut self, call_generation: u64, offer_id: u64) {
+        let matches = self.call.as_ref().is_some_and(|runtime| {
+            runtime
+                .call
+                .matches_video_upgrade_offer(call_generation, offer_id)
+        });
+        if !matches {
+            log::info!(
+                "[CALL] ignoring stale video upgrade approval generation={call_generation} offer={offer_id}"
+            );
+            return;
+        }
         let picked_camera = self
             .call
             .as_ref()
@@ -662,7 +673,11 @@ impl Worker {
                 if let Some(lost) = lost {
                     runtime.call.note_lost_device(lost);
                 }
-                match runtime.call.accept_video_upgrade(camera).await {
+                match runtime
+                    .call
+                    .accept_video_upgrade(camera, Some((call_generation, offer_id)))
+                    .await
+                {
                     Ok(frames) => {
                         if frames.is_some() {
                             runtime.frames = frames;
@@ -685,12 +700,12 @@ impl Worker {
         }
     }
 
-    pub(super) fn decline_video_upgrade(&mut self) {
-        if let Some(update) = self
-            .call
-            .as_mut()
-            .and_then(|runtime| runtime.call.decline_video_upgrade())
-        {
+    pub(super) fn decline_video_upgrade(&mut self, call_generation: u64, offer_id: u64) {
+        if let Some(update) = self.call.as_mut().and_then(|runtime| {
+            runtime
+                .call
+                .decline_video_upgrade(call_generation, offer_id)
+        }) {
             self.emit_call(update);
         }
     }
@@ -818,7 +833,8 @@ impl Worker {
     ) {
         let Some(runtime) = self.call.as_mut() else {
             if let Ok(mut source) = result {
-                source.stop();
+                source.signal_stop();
+                drop(tokio::task::spawn_blocking(move || source.stop()));
             }
             return;
         };
@@ -827,7 +843,8 @@ impl Worker {
             || !runtime.call.screen_share_pending()
         {
             if let Ok(mut source) = result {
-                source.stop();
+                source.signal_stop();
+                drop(tokio::task::spawn_blocking(move || source.stop()));
             }
             return;
         }

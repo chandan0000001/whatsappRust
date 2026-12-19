@@ -3545,6 +3545,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
     // The first row's top this frame, and the row named by `keep_place`, kept
     // so older history inserted above the reader can be compensated exactly.
     let mut first_row_top: Option<(String, f32)> = None;
+    let mut visible_top: Option<String> = None;
     let mut keep_top = None;
     let mut keep_drawn_top = None;
     // Whether this pass put the reader back on the row older history pushed
@@ -3833,6 +3834,9 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                             || estimated_height(message, layout_width, new_day, here),
                             |row| row.height,
                         );
+                        if visible_top.is_none() && before + height >= viewport.top() {
+                            visible_top = Some(message.id.clone());
+                        }
                         // A pass redone after the offset followed rows that
                         // grew keeps to the rows it laid out before (and any
                         // now on screen): measuring rows the shift brought
@@ -4785,7 +4789,8 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
     // in: the row the reader was looking at is the one to hold in place.
     // Remember the top row just drawn: background trimming (no
     // frame runs while minimized) anchors on it.
-    conversation.viewport_top = first_row_top.as_ref().map(|(id, _)| id.clone());
+    conversation.viewport_top =
+        visible_top.or_else(|| first_row_top.as_ref().map(|(id, _)| id.clone()));
     ui.ctx().data_mut(|data| match first_row_top {
         Some((id, top)) => {
             data.insert_temp(first_top_id, (id, top));
@@ -7718,10 +7723,7 @@ fn footer_over_picture(
             ui.scope_id().with(("not-sent", &message.id)),
             Sense::hover(),
         );
-        let hint = crate::i18n::gettext(
-            view.locale,
-            "This message could not be sent, and whatsappRust will not retry it. Send it again yourself.",
-        );
+        let hint = failed_delivery_hint(view, &message.id);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, hint.as_ref()));
         response.on_hover_text(hint);
     }
@@ -7911,10 +7913,7 @@ fn footer(
             ui.scope_id().with(("not-sent", &message.id)),
             Sense::hover(),
         );
-        let hint = crate::i18n::gettext(
-            view.locale,
-            "This message could not be sent, and whatsappRust will not retry it. Send it again yourself.",
-        );
+        let hint = failed_delivery_hint(view, &message.id);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, hint.as_ref()));
         response.on_hover_text(hint);
     }
@@ -12314,7 +12313,9 @@ fn video(
             }
         }
     }
+    let is_provisional = view.is_provisional(&message.id);
     let auto = ui.is_rect_visible(rect)
+        && !is_provisional
         && media.path.is_none()
         && matches!(media.state, MediaState::Idle)
         && view.auto_download
@@ -12327,19 +12328,41 @@ fn video(
             message: message.id.clone(),
         });
     }
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if response.clicked() {
+    let response = if is_provisional {
+        response
+    } else {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    };
+    if !is_provisional && response.clicked() {
         video_clicked(view, message, media, gif, auto, actions);
     }
     // The two clicks of a double-click play and pause between them; the
     // video then opens over the window as it was.
-    if response.double_clicked()
+    if !is_provisional
+        && response.double_clicked()
         && !gif
         && let Some(path) = &media.path
     {
         actions.push(expand_video_action(&message.id, path));
     }
     size.x
+}
+
+fn failed_delivery_hint(view: &View<'_>, message_id: &str) -> std::borrow::Cow<'static, str> {
+    if view
+        .provisional(message_id)
+        .is_some_and(|pending| pending.retryable)
+    {
+        crate::i18n::gettext(
+            view.locale,
+            "This message could not be sent. Use Retry to try again, or remove it.",
+        )
+    } else {
+        crate::i18n::gettext(
+            view.locale,
+            "This message could not be sent, and whatsappRust will not retry it. Send it again yourself.",
+        )
+    }
 }
 
 /// What "Fill the window" does: the video covers the window, starting it
@@ -15807,6 +15830,137 @@ END:VCARD"
             assert!(labels.contains(&"Remove"), "{labels:?}");
         });
     }
+
+    #[test]
+    fn retryable_failed_hint_mentions_retry_and_provisional_gif_ignores_auto_download_and_clicks() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install(&ctx);
+        with_still_view(|base| {
+            let mut message =
+                crate::archive::tests::message("1@s.whatsapp.net", "pending-gif", 0, true);
+            message.status = crate::model::Delivery::Failed;
+            message.content = crate::model::Content::Video {
+                media: crate::model::Media {
+                    mime: "video/mp4".to_owned(),
+                    size: 0,
+                    width: Some(180),
+                    height: Some(120),
+                    album: None,
+                    path: None,
+                    state: crate::model::MediaState::Idle,
+                },
+                caption: None,
+                seconds: None,
+                gif: true,
+                note: false,
+            };
+            let mut provisionals = HashMap::new();
+            provisionals.insert(
+                "pending-gif".to_owned(),
+                crate::model::ProvisionalSend {
+                    id: "pending-gif".to_owned(),
+                    chat: "1@s.whatsapp.net".to_owned(),
+                    attempt: 1,
+                    stage: crate::model::ProvisionalStage::Failed("Offline".to_owned()),
+                    payload: crate::model::ProvisionalPayload::Sticker {
+                        path: PathBuf::from("/tmp/missing.webp"),
+                    },
+                    quoting: None,
+                    poster: None,
+                    retryable: true,
+                },
+            );
+            let view = View {
+                auto_download: true,
+                provisional: Some(&provisionals),
+                ..*base
+            };
+            let mut actions = Vec::new();
+            let mut warmup = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(480.0, 260.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    bubble_frame(
+                        ui,
+                        &view,
+                        &view.palette,
+                        &message,
+                        None,
+                        false,
+                        false,
+                        320.0,
+                        &mut actions,
+                    );
+                },
+            );
+            warmup.textures_delta.clear();
+            actions.clear();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(480.0, 260.0))),
+                events: vec![
+                    egui::Event::PointerMoved(egui::pos2(240.0, 100.0)),
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(240.0, 100.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(240.0, 100.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                bubble_frame(
+                    ui,
+                    &view,
+                    &view.palette,
+                    &message,
+                    None,
+                    false,
+                    false,
+                    320.0,
+                    &mut actions,
+                );
+            });
+            output.textures_delta.clear();
+            let tree = output
+                .platform_output
+                .accesskit_update
+                .expect("accessibility tree");
+            let hint_matches = tree.nodes.iter().any(|(_, node)| {
+                node.label()
+                    .is_some_and(|text| text.contains("Use Retry to try again"))
+                    || node
+                        .value()
+                        .is_some_and(|text| text.contains("Use Retry to try again"))
+            });
+            assert!(
+                hint_matches,
+                "retryable provisional failure should surface retry hint; got {:?}",
+                tree.nodes
+                    .iter()
+                    .map(|(_, node)| (node.role(), node.label(), node.value()))
+                    .collect::<Vec<_>>()
+            );
+            assert!(failed_delivery_hint(&view, "pending-gif").contains("Use Retry to try again"));
+            assert!(failed_delivery_hint(&view, "other-id").contains("will not retry"));
+            assert!(
+                !actions.iter().any(|action| matches!(
+                    action,
+                    Action::Download { .. } | Action::OpenFile(_) | Action::PlayVideo { .. }
+                )),
+                "provisional GIF must not auto-download or trigger open/download on click: {actions:?}"
+            );
+        });
+    }
 }
 
 #[cfg(test)]
@@ -16333,7 +16487,7 @@ mod reaction_tests {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let measure = |app: &mut App, density: crate::chat_theme::ChatDensity| -> f32 {
-            app.account_mut().settings.chat_appearance.density = density;
+            app.account_mut().settings.chat_appearance.density = Some(density);
             if let Some(conv) = app.account_mut().conversations.get_mut(&chat_id) {
                 conv.rows.clear();
             }

@@ -150,6 +150,6 @@ All live-account tests remain **PENDING** maintainer confirmation against a real
 ## 8. Exact maintainer launch command
 
 ```sh
-cd /home/chandan/Desktop/whatsappRust
+# Run from the repository root
 scripts/run-test-profile.sh
 ```

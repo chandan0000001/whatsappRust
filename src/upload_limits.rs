@@ -190,6 +190,23 @@ pub fn validate_len(
     }
 }
 
+fn is_gif_path_or_magic(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return crate::backend::local_gif::is_gif_path(path);
+    };
+    let mut header = [0u8; 6];
+    if matches!(file.read(&mut header), Ok(6) if crate::backend::local_gif::is_gif_magic(&header)) {
+        return true;
+    }
+    if crate::backend::local_gif::is_gif_path(path) {
+        return !matches!(
+            sniff_media_file(path),
+            Some(SniffedMedia::Image { .. } | SniffedMedia::Video { .. })
+        );
+    }
+    false
+}
+
 /// Resolves the active limit rule for a file length & path (`180 MB` cap first, then stricter
 /// `16 MiB` inline GIF limit when not sent explicitly as a document).
 pub fn validate_file_len(
@@ -199,7 +216,7 @@ pub fn validate_file_len(
 ) -> Result<(), UploadLimitRejection> {
     let file_name = safe_file_name(path);
     validate_len(len, file_name.clone(), UploadLimit::Attachment)?;
-    if !documents && crate::backend::local_gif::is_gif_path(path) {
+    if !documents && is_gif_path_or_magic(path) {
         validate_len(len, file_name, UploadLimit::InlineGif)?;
     }
     Ok(())
@@ -235,7 +252,7 @@ pub fn validate_existing_path_limit(
 
 /// Computes which `UploadLimit` applies to `path` given `documents`.
 pub fn effective_limit_for_path(path: &Path, documents: bool) -> UploadLimit {
-    if !documents && crate::backend::local_gif::is_gif_path(path) {
+    if !documents && is_gif_path_or_magic(path) {
         UploadLimit::InlineGif
     } else {
         UploadLimit::Attachment
@@ -489,48 +506,88 @@ impl SniffedMedia {
     }
 }
 
+fn is_supported_mp4_brand(brand: &[u8]) -> bool {
+    matches!(
+        brand,
+        b"isom"
+            | b"iso2"
+            | b"iso3"
+            | b"iso4"
+            | b"iso5"
+            | b"iso6"
+            | b"mp41"
+            | b"mp42"
+            | b"avc1"
+            | b"M4V "
+            | b"M4VH"
+            | b"M4VP"
+            | b"M4A "
+            | b"M4B "
+            | b"dash"
+            | b"f4v "
+    )
+}
+
 fn has_mp4_ftyp(head: &[u8]) -> bool {
-    head.len() >= 12
-        && &head[4..8] == b"ftyp"
-        && matches!(
-            &head[8..12],
-            b"isom"
-                | b"iso2"
-                | b"mp41"
-                | b"mp42"
-                | b"avc1"
-                | b"M4V "
-                | b"M4VH"
-                | b"M4VP"
-                | b"dash"
-                | b"f4v "
-        )
+    if head.len() < 12 || &head[4..8] != b"ftyp" {
+        return false;
+    }
+    let major = &head[8..12];
+    if major == b"qt  " {
+        return false;
+    }
+    if is_supported_mp4_brand(major) {
+        return true;
+    }
+    let box_size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+    let box_end = if box_size >= 16 {
+        box_size.min(head.len())
+    } else {
+        head.len()
+    };
+    if box_end < 20 {
+        return false;
+    }
+    head[16..box_end]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|chunk| is_supported_mp4_brand(chunk))
 }
 
 fn sniff_mp4_reader<R: std::io::Read + std::io::Seek>(reader: R, size: u64) -> SniffedMedia {
     let Ok(mp4) = mp4::Mp4Reader::read_header(reader, size) else {
         return SniffedMedia::InvalidMedia(MediaRejectionReason::InvalidVideo);
     };
-    let Some(track) = mp4
+    if let Some(track) = mp4
         .tracks()
         .values()
         .find(|track| track.track_type().ok() == Some(mp4::TrackType::Video))
-    else {
-        return SniffedMedia::InvalidMedia(MediaRejectionReason::InvalidVideo);
-    };
-    let (width, height) = (u32::from(track.width()), u32::from(track.height()));
-    if width == 0 || height == 0 {
-        return SniffedMedia::InvalidMedia(MediaRejectionReason::InvalidVideo);
+    {
+        let (width, height) = (u32::from(track.width()), u32::from(track.height()));
+        if width == 0 || height == 0 {
+            return SniffedMedia::InvalidMedia(MediaRejectionReason::InvalidVideo);
+        }
+        let seconds = mp4.duration().as_secs_f64().round() as u32;
+        let h264 = track.media_type().ok() == Some(mp4::MediaType::H264);
+        return SniffedMedia::Video {
+            mime: "video/mp4",
+            width,
+            height,
+            seconds,
+            h264,
+        };
     }
-    let seconds = mp4.duration().as_secs_f64().round() as u32;
-    let h264 = track.media_type().ok() == Some(mp4::MediaType::H264);
-    SniffedMedia::Video {
-        mime: "video/mp4",
-        width,
-        height,
-        seconds,
-        h264,
+    if mp4
+        .tracks()
+        .values()
+        .any(|track| track.track_type().ok() == Some(mp4::TrackType::Audio))
+    {
+        return SniffedMedia::Audio {
+            mime: "audio/mp4".to_owned(),
+        };
     }
+    SniffedMedia::InvalidMedia(MediaRejectionReason::InvalidVideo)
 }
 
 fn map_image_format(format: image::ImageFormat) -> Option<(&'static str, bool)> {
@@ -883,6 +940,80 @@ mod tests {
             Some(SniffedMedia::InvalidMedia(
                 MediaRejectionReason::EmptyOrUnreadable
             ))
+        );
+    }
+
+    #[test]
+    fn sniff_accepts_compatible_mp4_brands_and_audio_only_m4a() {
+        let dir = tempfile::tempdir().unwrap();
+        let sample_mp4 = std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/video/sample.mp4"
+        ));
+        let mut mp4_bytes = std::fs::read(&sample_mp4).unwrap();
+        assert_eq!(&mp4_bytes[4..8], b"ftyp");
+        let compatible = has_mp4_ftyp(b"\x00\x00\x00\x18ftypiso6\x00\x00\x02\x00iso6isom");
+        assert!(compatible, "iso6 with compatible isom must be accepted");
+        assert!(!has_mp4_ftyp(
+            b"\x00\x00\x00\x14ftypqt  \x00\x00\x02\x00isom"
+        ));
+        // Patch major brand of sample.mp4 to iso6 (with isom in compatible brands) if box allows.
+        let box_len =
+            u32::from_be_bytes([mp4_bytes[0], mp4_bytes[1], mp4_bytes[2], mp4_bytes[3]]) as usize;
+        if box_len >= 20 {
+            mp4_bytes[8..12].copy_from_slice(b"iso6");
+            let iso6_path = dir.path().join("iso6.mp4");
+            std::fs::write(&iso6_path, &mp4_bytes).unwrap();
+            assert!(matches!(
+                sniff_media_file(&iso6_path),
+                Some(SniffedMedia::Video { .. })
+            ));
+        }
+
+        // Build an audio-only isom M4A file via mp4::Mp4Writer.
+        let m4a_path = dir.path().join("voice.m4a");
+        {
+            let file = std::fs::File::create(&m4a_path).unwrap();
+            let config = mp4::Mp4Config {
+                major_brand: str::parse("isom").unwrap(),
+                minor_version: 512,
+                compatible_brands: vec![str::parse("isom").unwrap(), str::parse("mp42").unwrap()],
+                timescale: 1000,
+            };
+            let mut writer = mp4::Mp4Writer::write_start(file, &config).unwrap();
+            writer
+                .add_track(&mp4::TrackConfig {
+                    track_type: mp4::TrackType::Audio,
+                    timescale: 48_000,
+                    language: "und".to_owned(),
+                    media_conf: mp4::MediaConfig::AacConfig(mp4::AacConfig {
+                        bitrate: 64_000,
+                        profile: mp4::AudioObjectType::AacLowComplexity,
+                        freq_index: mp4::SampleFreqIndex::Freq48000,
+                        chan_conf: mp4::ChannelConfig::Mono,
+                    }),
+                })
+                .unwrap();
+            writer
+                .write_sample(
+                    1,
+                    &mp4::Mp4Sample {
+                        start_time: 0,
+                        duration: 1024,
+                        rendering_offset: 0,
+                        is_sync: true,
+                        bytes: mp4::Bytes::from(vec![0xDE, 0xAD]),
+                    },
+                )
+                .unwrap();
+            writer.write_end().unwrap();
+        }
+        let sniffed_m4a = sniff_media_file(&m4a_path).expect("m4a exists");
+        assert_eq!(
+            sniffed_m4a,
+            SniffedMedia::Audio {
+                mime: "audio/mp4".to_owned()
+            }
         );
     }
 }

@@ -20,7 +20,7 @@
 #   report              write a markdown report of the prepared/recorded sync
 #   record <commit>     record <commit> as the integrated upstream commit
 #                       (run only after you merged it into develop yourself)
-#   abort               remove the prepared worktree/branch created by prepare
+#   abort [--discard]   remove the prepared worktree/branch (--discard forces dirty)
 #
 # Environment overrides (used by tests with temporary repositories):
 #   UPSTREAM_SYNC_UPSTREAM_URL   expected upstream URL (default: crmne/zapfast)
@@ -41,14 +41,18 @@ die() { echo "upstream-sync: $*" >&2; exit "${EXIT_CODE:-1}"; }
 usage() { sed -n '2,33p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 need_repo() { git rev-parse --git-dir >/dev/null 2>&1 || { EXIT_CODE=3 die "not inside a git repository"; }; }
 
-state_file() { echo "$(git rev-parse --git-dir)/upstream-sync.state"; }
-state_get() { grep "^$1=" "$(state_file)" 2>/dev/null | head -1 | cut -d= -f2- || true; }
+state_file() { echo "$(git rev-parse --git-common-dir)/upstream-sync.state"; }
+state_get() { grep "^$1=" "$(state_file)" 2>/dev/null | head -n 1 | cut -d= -f2- || true; }
 state_set() {
   local f; f="$(state_file)"; touch "$f"
   grep -v "^$1=" "$f" > "$f.tmp" 2>/dev/null || true
   printf '%s=%s\n' "$1" "$2" >> "$f.tmp"; mv "$f.tmp" "$f"
 }
-state_del() { local f; f="$(state_file)"; [ -f "$f" ] && grep -v "^$1=" "$f" > "$f.tmp" && mv "$f.tmp" "$f" || true; }
+state_del() {
+  local f; f="$(state_file)"; [ -f "$f" ] || return 0
+  grep -v "^$1=" "$f" > "$f.tmp" || true
+  mv "$f.tmp" "$f"
+}
 
 current_branch() { git symbolic-ref --short -q HEAD || echo "(detached)"; }
 
@@ -102,12 +106,12 @@ resolve_ref() {
 risk_flags() {
   # Echo risk notes for paths changed between merge-base and <commit>.
   local base="$1" head="$2" paths; paths="$(git diff --name-only "$base..$head")"
-  echo "$paths" | grep -Eq '(^|/)(Cargo\.toml|Cargo\.lock)$' && echo "RISK dependencies: Cargo.toml/Cargo.lock changed - review pinned forks and policy in AGENTS.md"
-  echo "$paths" | grep -Eq 'archive|encryption|keyring|credential' && echo "RISK auth/encryption/storage: archive, encryption or keyring code changed - review schema and key handling"
-  echo "$paths" | grep -Eq 'src/archive\.rs|SCHEMA|MIGRATION' && echo "RISK database schema: archive schema/migrations may have changed"
-  echo "$paths" | grep -Eq 'src/(backend|app|ui|paths|settings)/|src/(backend|app|ui|paths|settings)\.rs' && echo "NOTE integration: app/backend/UI/settings code changed - expect branding conflicts"
-  echo "$paths" | grep -Eq '\.github/workflows|packaging/|\.github/' && echo "RISK publishing: workflows or packaging changed - do not let upstream release automation run on this fork"
-  echo "$paths" | grep -Eq 'assets/sounds|LICENSE|THIRD-PARTY' && echo "RISK licensing: license/asset files changed - audit notices before keeping them"
+  grep -Eq '(^|/)(Cargo\.toml|Cargo\.lock)$' <<< "$paths" && echo "RISK dependencies: Cargo.toml/Cargo.lock changed - review pinned forks and policy in AGENTS.md"
+  grep -Eq 'archive|encryption|keyring|credential' <<< "$paths" && echo "RISK auth/encryption/storage: archive, encryption or keyring code changed - review schema and key handling"
+  grep -Eq 'src/archive\.rs|SCHEMA|MIGRATION' <<< "$paths" && echo "RISK database schema: archive schema/migrations may have changed"
+  grep -Eq 'src/(backend|app|ui|paths|settings)/|src/(backend|app|ui|paths|settings)\.rs' <<< "$paths" && echo "NOTE integration: app/backend/UI/settings code changed - expect branding conflicts"
+  grep -Eq '\.github/workflows|packaging/|\.github/' <<< "$paths" && echo "RISK publishing: workflows or packaging changed - do not let upstream release automation run on this fork"
+  grep -Eq 'assets/sounds|LICENSE|THIRD-PARTY' <<< "$paths" && echo "RISK licensing: license/asset files changed - audit notices before keeping them"
   return 0
 }
 
@@ -143,7 +147,7 @@ cmd_check() {
     new="$(git rev-list --count "$recorded..$target" 2>/dev/null || echo '?')"
     echo "integrated:        $(git rev-parse --short "$recorded" 2>/dev/null || echo "$recorded")"
     echo "new upstream commits since integrated: $new"
-    [ "$new" != "0" ] && git log --oneline "$recorded..$target" | head -30
+    [ "$new" != "0" ] && git log --max-count=30 --oneline "$recorded..$target"
   else
     echo "integrated:        none recorded - run: $0 record <commit> after a reviewed merge"
   fi
@@ -160,7 +164,7 @@ cmd_preview() {
   echo "commit:     $(git rev-parse "$commit")"
   echo "merge-base: $(git rev-parse --short "$base") ($(git log -1 --format=%s "$base"))"
   echo "commits:    $(git rev-list --count "$base..$commit") ahead of merge-base"
-  git log --oneline "$base..$commit" | head -40
+  git log --max-count=40 --oneline "$base..$commit"
   echo "--- diffstat ---"; git diff --stat "$base..$commit" | tail -20
   local risks; risks="$(risk_flags "$base" "$commit")"; [ -n "$risks" ] && { echo "--- risk flags ---"; echo "$risks"; }
   echo "(preview only: nothing was fetched into your branches, merged, or modified)"
@@ -188,8 +192,8 @@ cmd_prepare() {
   else
     echo "merge:    CONFLICTS in the isolated worktree - nothing was resolved for you." >&2
     git -C "$wt" status --short >&2
-    echo "resolve in $wt, or run: $0 abort" >&2
-    EXIT_CODE=5; return 0
+    echo "resolve and commit in $wt, or run: $0 abort --discard" >&2
+    return 5
   fi
 }
 
@@ -197,8 +201,8 @@ cmd_validate() {
   local wt; wt="$(state_get prepared_worktree)"
   [ -n "$wt" ] && [ -d "$wt" ] || { EXIT_CODE=7 die "nothing prepared; run prepare first"; }
   cd "$wt"
-  if [ -n "$(git status --porcelain)" ] && git diff --name-only --diff-filter=U | grep -q .; then
-    EXIT_CODE=5 die "unresolved conflicts remain in $wt"
+  if git rev-parse -q --verify MERGE_HEAD >/dev/null || [ -n "$(git status --porcelain)" ]; then
+    EXIT_CODE=5 die "unresolved conflicts or uncommitted changes remain in $wt; commit your resolution before validating"
   fi
   command -v cargo >/dev/null || { EXIT_CODE=6 die "cargo not found; validation skipped is NOT a pass"; }
   echo "== cargo fmt --all --check =="; cargo fmt --all --check || { EXIT_CODE=6 die "fmt failed"; }
@@ -220,7 +224,7 @@ cmd_report() {
     echo "- prepared from: develop at $(git rev-parse --short develop 2>/dev/null || echo '?')"
     if [ -n "$target" ]; then
       echo; echo "## Risk flags"; risk_flags "$(git merge-base develop "$target")" "$target"
-      echo; echo "## Commits"; git log --oneline "$(git merge-base develop "$target")..$target" | head -50
+      echo; echo "## Commits"; git log --max-count=50 --oneline "$(git merge-base develop "$target")..$target"
     fi
     echo; echo "No merge into main/develop was performed by this tool."
   } > "$out"
@@ -243,9 +247,24 @@ EOF
 }
 
 cmd_abort() {
+  local discard=0
+  if [ "${1:-}" = "--discard" ]; then
+    discard=1
+    shift
+  elif [ $# -gt 0 ]; then
+    EXIT_CODE=2 die "usage: $0 abort [--discard]"
+  fi
   local wt branch; wt="$(state_get prepared_worktree)"; branch="$(state_get prepared_branch)"
   [ -n "$wt" ] || { EXIT_CODE=7 die "nothing prepared"; }
-  [ -d "$wt" ] && git worktree remove --force "$wt" || true
+  if [ -d "$wt" ]; then
+    if [ "$discard" = 1 ]; then
+      git worktree remove --force "$wt" || { EXIT_CODE=4 die "could not remove $wt"; }
+    else
+      git worktree remove "$wt" 2>/dev/null || {
+        EXIT_CODE=4 die "worktree $wt has uncommitted or conflicted changes; commit/stash them or re-run '$0 abort --discard' to discard them"
+      }
+    fi
+  fi
   [ -n "$branch" ] && git branch -D "$branch" >/dev/null 2>&1 || true
   state_del prepared_worktree; state_del prepared_branch; state_del prepared_target; state_del validated
   echo "aborted: removed $wt and branch $branch (develop/main untouched)"

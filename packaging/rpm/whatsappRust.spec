@@ -1,22 +1,17 @@
 # whatsappRust built from its release source, for openSUSE OBS. Cargo fetches the
 # locked dependencies while building, so the OBS package needs network access
-# during builds. On Fedora it makes the last build of the retired COPR
-# (paolino/whatsappRust), which moves its users to pkgs.plenty.is: see the bridge
-# below and PACKAGING.md.
+# during builds. This fork has no Fedora COPR and publishes no pkgs.plenty.is
+# build, so there is no COPR bridge scriptlet (upstream's moved its retired
+# COPR's users to pkgs.plenty.is); packaging/rpm/copr-bridge.sh therefore does
+# not exist here and nothing may reference it.
 
 Name:           whatsappRust
 Version:        @VERSION@
-%if 0%{?fedora}
-# Below the pkgs.plenty.is build of the same version (release 1), so dnf
-# replaces this one with it as soon as that repository has it.
-Release:        0.1%{?dist}
-%else
 Release:        1%{?dist}
-%endif
 Summary:        Fast native WhatsApp client
 License:        MIT
-URL:            https://github.com/chandan0000001/whatsappRust
-Source0:        https://github.com/chandan0000001/whatsappRust/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.tar.gz
+URL:            https://github.com/chandanpersonal01/whatsappRust
+Source0:        https://github.com/chandanpersonal01/whatsappRust/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.tar.gz
 
 # ring compiles its own C, and LTO objects in its archive leave the link
 # without ring_core_* symbols, as on Arch.
@@ -56,11 +51,6 @@ Recommends:     google-noto-color-emoji-fonts
 Recommends:     xdg-desktop-portal
 Provides:       fastsapp = %{version}-%{release}
 Obsoletes:      fastsapp < %{version}-%{release}
-%if 0%{?fedora}
-Requires(post): coreutils
-Requires(post): grep
-Requires(post): sed
-%endif
 
 %description
 whatsappRust is a native WhatsApp client for the desktop, written in Rust with
@@ -83,12 +73,6 @@ install -Dm644 packaging/icons/whatsappRust.svg %{buildroot}%{_datadir}/icons/hi
 install -Dm644 contrib/omarchy/whatsappRust.json.tpl %{buildroot}%{_datadir}/whatsappRust/omarchy/whatsappRust.json.tpl
 install -Dm755 contrib/omarchy/whatsappRust-theme %{buildroot}%{_datadir}/whatsappRust/omarchy/whatsappRust-theme
 
-%if 0%{?fedora}
-# The COPR bridge: adds the pkgs.plenty.is repository and its key, unowned,
-# and turns the COPR off. The script is the file the tests run.
-%post -f packaging/rpm/copr-bridge.sh
-%endif
-
 %files
 %license LICENSE THIRD-PARTY-NOTICES.md
 %doc README.md
@@ -99,4 +83,4 @@ install -Dm755 contrib/omarchy/whatsappRust-theme %{buildroot}%{_datadir}/whatsa
 
 %changelog
 * @DATE@ Carmine Paolino <carmine@paolino.me> - @VERSION@-1
-- whatsappRust @VERSION@: https://github.com/chandan0000001/whatsappRust/releases/tag/v@VERSION@
+- whatsappRust @VERSION@: https://github.com/chandanpersonal01/whatsappRust/releases/tag/v@VERSION@

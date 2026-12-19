@@ -2428,7 +2428,7 @@ fn wallpaper_image_sample(app: &mut App) {
     app.wallpaper_image.show_now(&path, image);
     app.account_mut().settings.wallpaper_image = Some(path.clone());
     app.account_mut().settings.chat_appearance.background =
-        crate::chat_theme::ChatBackground::Image(path);
+        Some(crate::chat_theme::ChatBackground::Image(path));
 }
 
 /// Sample stars, and the left panel that lists them. `menu` keeps one row's
@@ -3384,7 +3384,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 use crate::updates::{DownloadState, Installation, Kind, Prepared};
                 app.update = Some(crate::updates::Release {
                     version: "99.0.0".to_owned(),
-                    url: "https://github.com/chandan0000001/whatsappRust/releases/latest"
+                    url: "https://github.com/chandanpersonal01/whatsappRust/releases/latest"
                         .to_owned(),
                     published_at: None,
                 });
@@ -5162,7 +5162,7 @@ pub fn call_sample(app: &mut App, incoming: bool, video: bool) {
         speaker_muted: false,
         remote_video: video && !incoming,
         remote_screen_sharing: false,
-        video_requested: false,
+        video_offer: None,
         video_upgrade: None,
         outcome: None,
         peer_audio: None,
@@ -9354,6 +9354,7 @@ mod tests {
             on.events
                 .send(crate::backend::Event::HistoryUnavailable {
                     chat: on.chat.clone(),
+                    generation: on.app.account().conversation_generation(&on.chat),
                     error: error.into(),
                 })
                 .unwrap();
@@ -15049,11 +15050,22 @@ mod tests {
 
     /// Activate a named review control through real pointer events.
     fn click_review_button(app: &mut App, ctx: &egui::Context, label: &str) {
-        let at = accessible_nodes(app, ctx, Vec::new())
-            .into_iter()
-            .find(|(text, role, _)| text == label && *role == egui::accesskit::Role::Button)
-            .unwrap_or_else(|| panic!("missing {label}"))
-            .2;
+        // Controls such as "Edit picture" appear only once the staged
+        // file's inspection thread reports a static picture (see
+        // attachment_preview::inspect_staged_file). On a slow runner
+        // that takes more frames than a single probe, so keep
+        // rendering frames (bounded) until the control is drawn.
+        let mut at = None;
+        for _ in 0..120 {
+            at = accessible_nodes(app, ctx, Vec::new())
+                .into_iter()
+                .find(|(text, role, _)| text == label && *role == egui::accesskit::Role::Button)
+                .map(|(_, _, centre)| centre);
+            if at.is_some() {
+                break;
+            }
+        }
+        let at = at.unwrap_or_else(|| panic!("missing {label}"));
         frame_sized(app, ctx, 780.0, vec![egui::Event::PointerMoved(at)]);
         for pressed in [true, false] {
             frame_sized(
@@ -27461,7 +27473,7 @@ mod tests {
         }
         let value_lefts = [
             left_of("Chandan"),
-            left_of("chandan0000001/whatsappRust"),
+            left_of("chandanpersonal01/whatsappRust"),
             left_of("@coder_chandan"),
             left_of("crmne/zapfast"),
             left_of(crate::identity::VERSION),
@@ -28213,7 +28225,11 @@ mod long_chat_tests {
             use crate::backend::{Command, Event};
             while let Ok(command) = commands.try_recv() {
                 match command {
-                    Command::LoadChat { chat, before } => {
+                    Command::LoadChat {
+                        chat,
+                        before,
+                        generation,
+                    } => {
                         let mut messages = archive
                             .messages(
                                 &chat,
@@ -28225,14 +28241,19 @@ mod long_chat_tests {
                         if !complete {
                             messages.remove(0);
                         }
-                        let _ = events.send(Event::Messages {
+                        let _ = events.send(Event::HistoryPage {
                             chat,
+                            generation,
                             messages,
                             older: before.is_some(),
                             complete,
                         });
                     }
-                    Command::LoadNewer { chat, after } => {
+                    Command::LoadNewer {
+                        chat,
+                        after,
+                        generation,
+                    } => {
                         let mut messages = archive
                             .messages_after(
                                 &chat,
@@ -28246,11 +28267,17 @@ mod long_chat_tests {
                         }
                         let _ = events.send(Event::NewerMessages {
                             chat,
+                            generation,
                             messages,
                             complete,
                         });
                     }
-                    Command::LoadUntil { chat, id, before } => match archive.message(&chat, &id) {
+                    Command::LoadUntil {
+                        chat,
+                        id,
+                        before,
+                        generation,
+                    } => match archive.message(&chat, &id) {
                         Ok(Some(target)) => {
                             let messages = archive
                                 .messages_range(
@@ -28260,8 +28287,9 @@ mod long_chat_tests {
                                     2000,
                                 )
                                 .unwrap();
-                            let _ = events.send(Event::Messages {
+                            let _ = events.send(Event::HistoryPage {
                                 chat,
+                                generation,
                                 messages,
                                 older: true,
                                 complete: false,
@@ -28270,6 +28298,7 @@ mod long_chat_tests {
                         _ => {
                             let _ = events.send(Event::HistoryUnavailable {
                                 chat,
+                                generation,
                                 error: "not stored".into(),
                             });
                         }

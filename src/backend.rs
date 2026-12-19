@@ -318,6 +318,7 @@ pub enum Command {
     LoadChat {
         chat: ChatId,
         before: Option<PageKey>,
+        generation: u64,
     },
     /// Loads archived chat messages after an optional boundary (the
     /// mirror of `LoadChat`), for refilling a resident window whose
@@ -325,6 +326,7 @@ pub enum Command {
     LoadNewer {
         chat: ChatId,
         after: Option<PageKey>,
+        generation: u64,
     },
     /// Asks for one chat's active pins, for the line under its header.
     LoadPins(ChatId),
@@ -383,6 +385,7 @@ pub enum Command {
         chat: ChatId,
         id: String,
         before: PageKey,
+        generation: u64,
     },
     /// Searches visible archived message text.
     SearchMessages {
@@ -592,10 +595,16 @@ pub enum Command {
     SetCallSpeakerMuted(bool),
     /// Turns the current call's camera on or off.
     SetCallCamera(bool),
-    /// Accepts the peer's incoming video upgrade request.
-    AcceptVideoUpgrade,
+    /// Accepts the peer's incoming video upgrade request for an exact call and offer identity.
+    AcceptVideoUpgrade {
+        call_generation: u64,
+        offer_id: u64,
+    },
     /// Dismisses/declines the peer's incoming video upgrade request locally.
-    DeclineVideoUpgrade,
+    DeclineVideoUpgrade {
+        call_generation: u64,
+        offer_id: u64,
+    },
     /// Cancels an outgoing pending video upgrade request.
     CancelVideoUpgrade,
     /// Downgrades a 1:1 video call back to voice.
@@ -771,9 +780,13 @@ pub enum Command {
     /// Asks for a folder for new downloads.
     PickDownloadFolder,
     /// Asks for a wallpaper image and copies it into the state directory.
-    PickWallpaperImage,
-    /// Deletes the copied wallpaper image.
-    RemoveWallpaperImage,
+    PickWallpaperImage {
+        chat: Option<String>,
+    },
+    /// Deletes the copied wallpaper image (account-wide or chat-scoped).
+    RemoveWallpaperImage {
+        chat: Option<String>,
+    },
     /// Changes our display name and About text; `None` keeps the current one.
     SetProfile {
         name: Option<String>,
@@ -948,6 +961,7 @@ pub enum Command {
     },
     /// Internal: a made sticker, and where it goes.
     StickerMade {
+        session_generation: u64,
         result: Result<PathBuf, String>,
         chat: Option<ChatId>,
         quoting: Option<crate::model::ReplyTarget>,
@@ -1251,8 +1265,15 @@ pub enum Command {
         paths: Vec<PathBuf>,
         documents: bool,
     },
+    /// Internal file-picker result with off-thread content classification.
+    PickedClassified {
+        chat: ChatId,
+        items: Vec<(PathBuf, Option<crate::upload_limits::SniffedMedia>)>,
+        documents: bool,
+    },
     /// Internal uploaded attachment ready for archiving and sending.
     Outbound {
+        session_generation: u64,
         chat: ChatId,
         row: Box<Message>,
         raw: Vec<u8>,
@@ -1264,6 +1285,7 @@ pub enum Command {
     },
     /// Internal progress transition for an optimistic provisional send.
     ProvisionalStage {
+        session_generation: u64,
         chat: ChatId,
         pending_id: String,
         attempt: u64,
@@ -1271,6 +1293,7 @@ pub enum Command {
     },
     /// Internal failure for an optimistic provisional send before archiving.
     ProvisionalFailed {
+        session_generation: u64,
         chat: ChatId,
         pending_id: String,
         attempt: u64,
@@ -1544,12 +1567,35 @@ pub enum Event {
         older: bool,
         complete: bool,
     },
+    /// Generation-tagged response to [`Command::LoadChat`] or [`Command::LoadUntil`].
+    HistoryPage {
+        chat: ChatId,
+        generation: u64,
+        messages: Vec<Message>,
+        older: bool,
+        complete: bool,
+    },
+    /// Archive read failure for a generation-tagged history page request.
+    HistoryPageFailed {
+        chat: ChatId,
+        generation: u64,
+        older: bool,
+        error: String,
+    },
     /// Chat messages after a boundary, ascending. `complete` means the
     /// archive has no newer rows beyond this page.
     NewerMessages {
         chat: ChatId,
+        generation: u64,
         messages: Vec<Message>,
         complete: bool,
+    },
+    /// Archive read failure for [`Command::LoadNewer`]; releases `loading_newer`
+    /// without clearing the gap cursor so scrolling can retry.
+    NewerMessagesFailed {
+        chat: ChatId,
+        generation: u64,
+        error: String,
     },
     /// History toward a message (`Command::LoadUntil`) that could not be
     /// read, and why. It ends the chat's wait for older history as an empty
@@ -1557,6 +1603,7 @@ pub enum Event {
     /// waiting on it says this error alone, never "not found" before it.
     HistoryUnavailable {
         chat: ChatId,
+        generation: u64,
         error: String,
     },
     MessageUpdated(Box<Message>),
@@ -1580,6 +1627,12 @@ pub enum Event {
     Picked {
         chat: ChatId,
         paths: Vec<PathBuf>,
+        documents: bool,
+    },
+    /// Files selected for the composer alongside off-thread media inspection.
+    PickedClassified {
+        chat: ChatId,
+        items: Vec<(PathBuf, Option<crate::upload_limits::SniffedMedia>)>,
         documents: bool,
     },
     /// Live incoming message, for desktop notification when `notify` and
@@ -1775,7 +1828,10 @@ pub enum Event {
     /// A folder chosen for new downloads.
     DownloadFolderPicked(std::path::PathBuf),
     /// The copy of a chosen wallpaper image, or why it could not be used.
-    WallpaperImagePicked(Result<std::path::PathBuf, String>),
+    WallpaperImagePicked {
+        chat: Option<String>,
+        result: Result<std::path::PathBuf, String>,
+    },
     /// An audio file chosen as a notification sound.
     NotificationSoundPicked {
         mention: bool,

@@ -604,17 +604,27 @@ async fn request_reupload(
         return Err(error);
     };
     let request = MediaReuploadRequest { target, media_key };
-    match client.media_reupload().request(&request).await {
+    classify_reupload_result(client.media_reupload().request(&request).await)
+}
+
+pub(super) fn classify_reupload_result(
+    result: Result<MediaRetryResult, whatsapp_rust::MediaReuploadError>,
+) -> Result<String, String> {
+    match result {
         Ok(MediaRetryResult::Success { direct_path, .. }) => Ok(direct_path),
-        Ok(_) => Err("No longer available on WhatsApp's servers".to_owned()),
+        Ok(MediaRetryResult::NotFound | MediaRetryResult::DecryptionError)
+        | Err(whatsapp_rust::MediaReuploadError::Rejected {
+            code: Some(404 | 410),
+            ..
+        }) => Err("No longer available on WhatsApp's servers".to_owned()),
         // The phone is already fetching another file of this message, such
         // as a sticker's picture while its sound is asked for.
         Err(whatsapp_rust::MediaReuploadError::Conflict(_)) => {
             Err("Still fetching from your phone. Try again in a moment".to_owned())
         }
-        Err(_error) => {
-            log::info!("media re-upload was not granted");
-            Err("No longer available on WhatsApp's servers".to_owned())
+        Ok(MediaRetryResult::GeneralError) | Err(_) => {
+            log::info!("media re-upload did not complete; will allow retry");
+            Err("Could not reach your phone for media. Try again in a moment".to_owned())
         }
     }
 }
@@ -1486,7 +1496,7 @@ pub async fn run(
         early: Default::default(),
         link_watch: Default::default(),
         forward_queue: None,
-        local_gif_cancellations: HashMap::new(),
+        provisional_cancellations: HashMap::new(),
     };
     worker.load_state();
     worker.backfill();
@@ -1848,11 +1858,11 @@ impl wa_events::EventHandler for UiEvents {
 #[derive(Clone, Debug, PartialEq)]
 enum WithheldPage {
     /// `Command::LoadChat`.
-    Page(ChatId, Option<super::PageKey>),
+    Page(ChatId, Option<super::PageKey>, u64),
     /// `Command::LoadNewer`.
-    NewerPage(ChatId, Option<super::PageKey>),
+    NewerPage(ChatId, Option<super::PageKey>, u64),
     /// `Command::LoadUntil`.
-    Until(ChatId, String, super::PageKey),
+    Until(ChatId, String, super::PageKey, u64),
     /// `Command::ListChatShared`, with its request.
     Media(ChatId, u64),
 }
@@ -1974,8 +1984,9 @@ struct Worker {
     early: early_events::EarlyEvents,
     /// Notices a link that stays open after a sleep but carries nothing.
     link_watch: link_watch::LinkWatch,
-    /// Cancels in-flight local GIF conversions on dismiss, chat deletion, or shutdown.
-    local_gif_cancellations: HashMap<(String, u64), Arc<std::sync::atomic::AtomicBool>>,
+    /// Cancels in-flight provisional sends (stickers, GIFs, local GIFs) on dismiss,
+    /// chat clear, or logout before they reach the archive or wire.
+    provisional_cancellations: HashMap<(String, u64), Arc<std::sync::atomic::AtomicBool>>,
     /// Serial background phone-history prefetch.
     prefetch: prefetch::State,
     chat_export: chat_export::State,
@@ -2174,8 +2185,8 @@ struct Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        for flag in self.local_gif_cancellations.values() {
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        for flag in self.provisional_cancellations.values() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -2488,6 +2499,11 @@ impl Worker {
                     | Event::ChatHits { .. }
                     | Event::ChatUpdated(_)
                     | Event::Messages { .. }
+                    | Event::HistoryPage { .. }
+                    | Event::HistoryPageFailed { .. }
+                    | Event::NewerMessages { .. }
+                    | Event::NewerMessagesFailed { .. }
+                    | Event::HistoryUnavailable { .. }
                     | Event::MessageUpdated(_)
                     | Event::Incoming { .. }
                     | Event::Contacts(_)
@@ -4162,9 +4178,15 @@ impl Worker {
         // chat list they belong to has been sent.
         for page in std::mem::take(&mut self.withheld_pages) {
             match page {
-                WithheldPage::Page(chat, before) => self.send_page(&chat, before),
-                WithheldPage::NewerPage(chat, after) => self.send_newer_page(&chat, after),
-                WithheldPage::Until(chat, id, before) => self.load_until(chat, id, before),
+                WithheldPage::Page(chat, before, generation) => {
+                    self.send_page(&chat, before, generation);
+                }
+                WithheldPage::NewerPage(chat, after, generation) => {
+                    self.send_newer_page(&chat, after, generation);
+                }
+                WithheldPage::Until(chat, id, before, generation) => {
+                    self.load_until(chat, id, before, generation);
+                }
                 WithheldPage::Media(chat, request) => self.load_chat_media(chat, request),
             }
         }
@@ -4219,25 +4241,43 @@ impl Worker {
         let lid_chat = format!("{lid}@lid");
         if let Some(old) = self.contacts.remove(&lid_chat) {
             let merged = match self.contacts.get(&chat) {
-                Some(existing) => Contact {
-                    id: chat.clone(),
-                    full_name: existing
-                        .full_name
-                        .clone()
-                        .filter(|n| !n.is_empty())
-                        .or(old.full_name.filter(|n| !n.is_empty())),
-                    first_name: existing
-                        .first_name
-                        .clone()
-                        .filter(|n| !n.is_empty())
-                        .or(old.first_name.filter(|n| !n.is_empty())),
-                    push_name: existing
-                        .push_name
-                        .clone()
-                        .filter(|n| !n.is_empty())
-                        .or(old.push_name.filter(|n| !n.is_empty())),
-                    saved: existing.saved || old.saved,
-                },
+                Some(existing) => {
+                    let nonempty =
+                        |s: &Option<String>| s.as_ref().is_some_and(|text| !text.is_empty());
+                    let prefer_old = (old.saved && !existing.saved && nonempty(&old.full_name))
+                        || (!nonempty(&existing.full_name) && nonempty(&old.full_name));
+                    let (full_name, first_name) = if prefer_old {
+                        (
+                            old.full_name.clone().filter(|n| !n.is_empty()),
+                            old.first_name.clone().filter(|n| !n.is_empty()),
+                        )
+                    } else if nonempty(&existing.full_name) {
+                        (
+                            existing.full_name.clone().filter(|n| !n.is_empty()),
+                            existing.first_name.clone().filter(|n| !n.is_empty()),
+                        )
+                    } else {
+                        (
+                            None,
+                            existing
+                                .first_name
+                                .clone()
+                                .filter(|n| !n.is_empty())
+                                .or(old.first_name.clone().filter(|n| !n.is_empty())),
+                        )
+                    };
+                    Contact {
+                        id: chat.clone(),
+                        full_name,
+                        first_name,
+                        push_name: existing
+                            .push_name
+                            .clone()
+                            .filter(|n| !n.is_empty())
+                            .or(old.push_name.filter(|n| !n.is_empty())),
+                        saved: existing.saved || old.saved,
+                    }
+                }
                 None => Contact {
                     id: chat.clone(),
                     ..old
@@ -5544,6 +5584,10 @@ impl Worker {
         self.contact_generation = self.contact_generation.wrapping_add(1);
         self.privacy_generation = self.privacy_generation.wrapping_add(1);
         self.message_removals_in_flight.clear();
+        for flag in self.provisional_cancellations.values() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.provisional_cancellations.clear();
         self.send_turns.clear();
         // End any call the old account was on before its data is cleared. A runtime left standing
         // would keep running for an account that is gone, hold the next account's calls off, and
@@ -8250,9 +8294,19 @@ impl Worker {
             | Command::VotePoll { chat, .. }
             | Command::EditText { chat, .. }
             | Command::SendStickerPack { chat, .. }
-            | Command::StickerMade {
-                chat: Some(chat), ..
-            } if self.blocklist.contains(&self.canonical_str(chat)) => Some(chat),
+                if self.blocklist.contains(&self.canonical_str(chat)) =>
+            {
+                Some(chat)
+            }
+            Command::StickerMade {
+                session_generation,
+                chat: Some(chat),
+                ..
+            } if *session_generation == self.privacy_generation
+                && self.blocklist.contains(&self.canonical_str(chat)) =>
+            {
+                Some(chat)
+            }
             _ => None,
         };
         let writable = |chat: &str| match &command {
@@ -8271,7 +8325,33 @@ impl Worker {
                 "This conversation is read-only in whatsappRust",
             )
             .into_owned();
-            if matches!(&command, Command::CreatePoll { .. }) {
+            let provisional = match &command {
+                Command::SendSticker {
+                    pending_id: Some(pending_id),
+                    attempt,
+                    ..
+                }
+                | Command::SendGif {
+                    pending_id: Some(pending_id),
+                    attempt,
+                    ..
+                }
+                | Command::SendLocalGif {
+                    pending_id: Some(pending_id),
+                    attempt,
+                    ..
+                } => Some((pending_id.clone(), *attempt)),
+                _ => None,
+            };
+            if let Some((pending_id, attempt)) = provisional {
+                self.emit(Event::ProvisionalFailed {
+                    chat: chat.clone(),
+                    pending_id,
+                    attempt,
+                    error,
+                    retryable: false,
+                });
+            } else if matches!(&command, Command::CreatePoll { .. }) {
                 self.emit(Event::PollCreated {
                     chat: chat.clone(),
                     error: Some(error),
@@ -8316,8 +8396,14 @@ impl Worker {
             Command::SetCallMuted(muted) => self.set_call_muted(muted).await,
             Command::SetCallSpeakerMuted(muted) => self.set_call_speaker_muted(muted),
             Command::SetCallCamera(on) => self.set_call_camera(on).await,
-            Command::AcceptVideoUpgrade => self.accept_video_upgrade().await,
-            Command::DeclineVideoUpgrade => self.decline_video_upgrade(),
+            Command::AcceptVideoUpgrade {
+                call_generation,
+                offer_id,
+            } => self.accept_video_upgrade(call_generation, offer_id).await,
+            Command::DeclineVideoUpgrade {
+                call_generation,
+                offer_id,
+            } => self.decline_video_upgrade(call_generation, offer_id),
             Command::CancelVideoUpgrade => self.cancel_video_upgrade().await,
             Command::DowngradeToVoice => self.downgrade_to_voice().await,
             Command::SetCallScreenShare(on) => self.set_call_screen_share(on).await,
@@ -8517,8 +8603,16 @@ impl Worker {
                     self.pump_read_sync();
                 }
             }
-            Command::LoadChat { chat, before } => self.load_chat(chat, before),
-            Command::LoadNewer { chat, after } => self.send_newer_page(&chat, after),
+            Command::LoadChat {
+                chat,
+                before,
+                generation,
+            } => self.load_chat(chat, before, generation),
+            Command::LoadNewer {
+                chat,
+                after,
+                generation,
+            } => self.send_newer_page(&chat, after, generation),
             Command::SetChatExportAllowed(allowed) => {
                 self.chat_export.allowed = allowed;
                 if !allowed {
@@ -8550,7 +8644,12 @@ impl Worker {
             Command::SetHistoryPrefetch { on, focused } => {
                 self.prefetch.configure(on, focused);
             }
-            Command::LoadUntil { chat, id, before } => self.load_until(chat, id, before),
+            Command::LoadUntil {
+                chat,
+                id,
+                before,
+                generation,
+            } => self.load_until(chat, id, before, generation),
             Command::SearchMessages { query } => self.search_messages(query),
             Command::SearchChatMessages {
                 chat,
@@ -8709,9 +8808,16 @@ impl Worker {
                             );
                     }
                     let paths = dialog.pick_files().unwrap_or_default();
-                    let _ = commands.send(Command::Picked {
+                    let items = paths
+                        .into_iter()
+                        .map(|path| {
+                            let sniffed = crate::upload_limits::sniff_media_file(&path);
+                            (path, sniffed)
+                        })
+                        .collect();
+                    let _ = commands.send(Command::PickedClassified {
                         chat,
-                        paths,
+                        items,
                         documents,
                     });
                 });
@@ -8741,6 +8847,15 @@ impl Worker {
             } => self.emit(Event::Picked {
                 chat,
                 paths,
+                documents,
+            }),
+            Command::PickedClassified {
+                chat,
+                items,
+                documents,
+            } => self.emit(Event::PickedClassified {
+                chat,
+                items,
                 documents,
             }),
             Command::SendFiles {
@@ -8777,6 +8892,7 @@ impl Worker {
                 chat, width, height, rgba, view_once, caption, mentions, quoting,
             ),
             Command::Outbound {
+                session_generation,
                 chat,
                 row,
                 raw,
@@ -8784,31 +8900,68 @@ impl Worker {
                 pending_id,
                 attempt,
             } => {
-                if let Some(pid) = &pending_id {
-                    self.local_gif_cancellations.remove(&(pid.clone(), attempt));
+                let cancelled = pending_id.as_ref().is_some_and(|pid| {
+                    self.provisional_cancellations
+                        .remove(&(pid.clone(), attempt))
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                });
+                if cancelled || session_generation != self.privacy_generation {
+                    if cancelled
+                        && let Some(path) = row.content.media().and_then(|media| media.path.clone())
+                        && path.starts_with(self.dirs.media_cache_dir())
+                        && matches!(self.archive.file_in_use(&path), Ok(false))
+                    {
+                        self.drop_cached_media(&[path]);
+                    }
+                    return;
                 }
-                self.outbound(chat, *row, raw, turn, pending_id, attempt);
+                self.outbound(
+                    chat,
+                    *row,
+                    raw,
+                    turn,
+                    pending_id,
+                    attempt,
+                    session_generation,
+                );
             }
             Command::ProvisionalStage {
+                session_generation,
                 chat,
                 pending_id,
                 attempt,
                 stage,
-            } => self.emit(Event::ProvisionalStage {
-                chat,
-                pending_id,
-                attempt,
-                stage,
-            }),
+            } => {
+                if session_generation != self.privacy_generation
+                    || self
+                        .provisional_cancellations
+                        .get(&(pending_id.clone(), attempt))
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    return;
+                }
+                self.emit(Event::ProvisionalStage {
+                    chat,
+                    pending_id,
+                    attempt,
+                    stage,
+                });
+            }
             Command::ProvisionalFailed {
+                session_generation,
                 chat,
                 pending_id,
                 attempt,
                 error,
                 retryable,
             } => {
-                self.local_gif_cancellations
-                    .remove(&(pending_id.clone(), attempt));
+                let cancelled = self
+                    .provisional_cancellations
+                    .remove(&(pending_id.clone(), attempt))
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+                if cancelled || session_generation != self.privacy_generation {
+                    return;
+                }
                 self.emit(Event::ProvisionalFailed {
                     chat,
                     pending_id,
@@ -8821,8 +8974,8 @@ impl Worker {
                 pending_id,
                 attempt,
             } => {
-                if let Some(flag) = self.local_gif_cancellations.remove(&(pending_id, attempt)) {
-                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Some(flag) = self.provisional_cancellations.get(&(pending_id, attempt)) {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
                 }
             }
             Command::SendSticker {
@@ -8927,7 +9080,7 @@ impl Worker {
                     }
                 });
             }
-            Command::PickWallpaperImage => {
+            Command::PickWallpaperImage { chat } => {
                 let dirs = self.dirs.clone();
                 let events = self.events.clone();
                 let waker = self.waker.clone();
@@ -8944,12 +9097,20 @@ impl Worker {
                     else {
                         return;
                     };
-                    let result = crate::wallpaper::import(&path, &dirs.state);
-                    let _ = events.send(Event::WallpaperImagePicked(result));
+                    let result = match &chat {
+                        Some(chat_id) => {
+                            crate::wallpaper::import_for_chat(&path, &dirs.state, chat_id)
+                        }
+                        None => crate::wallpaper::import(&path, &dirs.state),
+                    };
+                    let _ = events.send(Event::WallpaperImagePicked { chat, result });
                     waker.wake();
                 });
             }
-            Command::RemoveWallpaperImage => crate::wallpaper::remove(&self.dirs.state),
+            Command::RemoveWallpaperImage { chat } => match chat {
+                Some(chat_id) => crate::wallpaper::remove_for_chat(&self.dirs.state, &chat_id),
+                None => crate::wallpaper::remove(&self.dirs.state),
+            },
             Command::SetProfile { name, about } => self.set_profile(name, about),
             Command::PickProfilePicture => {
                 let commands = self.commands.clone();
@@ -9365,6 +9526,7 @@ impl Worker {
                 let commands = self.commands.clone();
                 let dir = self.dirs.sticker_cache_dir().join("made");
                 let locale = self.locale;
+                let session_generation = self.privacy_generation;
                 tokio::task::spawn_blocking(move || {
                     let result = crate::upload_limits::read_file_bounded_sync(
                         &source,
@@ -9387,6 +9549,7 @@ impl Worker {
                         Ok(path)
                     });
                     let _ = commands.send(Command::StickerMade {
+                        session_generation,
                         result,
                         chat,
                         quoting,
@@ -9394,22 +9557,28 @@ impl Worker {
                 });
             }
             Command::StickerMade {
+                session_generation,
                 result,
                 chat,
                 quoting,
-            } => match (result, chat) {
-                (Ok(path), Some(chat)) => self.send_sticker(chat, path, quoting, None, 0),
-                (Ok(path), None) => {
-                    self.favorite_sticker(&path);
-                    self.emit(Event::Info(
-                        crate::i18n::gettext(self.locale, "Added to favorites").into_owned(),
-                    ));
+            } => {
+                if session_generation != self.privacy_generation {
+                    return;
                 }
-                (Err(error), _) => self.emit(Event::Error(
-                    crate::i18n::gettext(self.locale, "Could not make the sticker: {error}")
-                        .replace("{error}", &sticker_failure(self.locale, &error)),
-                )),
-            },
+                match (result, chat) {
+                    (Ok(path), Some(chat)) => self.send_sticker(chat, path, quoting, None, 0),
+                    (Ok(path), None) => {
+                        self.favorite_sticker(&path);
+                        self.emit(Event::Info(
+                            crate::i18n::gettext(self.locale, "Added to favorites").into_owned(),
+                        ));
+                    }
+                    (Err(error), _) => self.emit(Event::Error(
+                        crate::i18n::gettext(self.locale, "Could not make the sticker: {error}")
+                            .replace("{error}", &sticker_failure(self.locale, &error)),
+                    )),
+                }
+            }
             Command::PreparePicturePreview {
                 target,
                 width,
@@ -9458,8 +9627,9 @@ impl Worker {
                 let commands = self.commands.clone();
                 let dir = self.dirs.media_cache_dir().join("edited");
                 tokio::task::spawn_blocking(move || {
-                    let result =
-                        super::picture_edit::write(&source, width, height, crop, turns, &dir);
+                    let result = super::picture_edit::write_unique(
+                        &source, width, height, crop, turns, &dir,
+                    );
                     let _ = commands.send(Command::PictureEdited { target, result });
                 });
             }
@@ -11765,8 +11935,8 @@ impl Worker {
         }
     }
 
-    fn load_chat(&mut self, chat: ChatId, before: Option<super::PageKey>) {
-        self.send_page(&chat, before.clone());
+    fn load_chat(&mut self, chat: ChatId, before: Option<super::PageKey>, generation: u64) {
+        self.send_page(&chat, before.clone(), generation);
         if before.is_none()
             && let Ok(ids) = self.archive.starred_ids(&chat)
         {
@@ -12684,8 +12854,8 @@ impl Worker {
     }
 
     /// Sends a page of the archive, the newest one or the one before `before`.
-    fn send_page(&mut self, chat: &ChatId, before: Option<super::PageKey>) {
-        if self.withhold(WithheldPage::Page(chat.clone(), before.clone())) {
+    fn send_page(&mut self, chat: &ChatId, before: Option<super::PageKey>, generation: u64) {
+        if self.withhold(WithheldPage::Page(chat.clone(), before.clone(), generation)) {
             return;
         }
         match self.archive.messages(
@@ -12701,17 +12871,21 @@ impl Worker {
                 for message in &mut messages {
                     self.polish(message);
                 }
-                self.emit(Event::Messages {
+                self.emit(Event::HistoryPage {
                     chat: chat.clone(),
+                    generation,
                     messages,
                     older: before.is_some(),
                     complete,
                 });
             }
-            Err(error) => self.emit(Event::Error(
-                crate::i18n::gettext(self.locale, "Could not read the chat: {error}")
+            Err(error) => self.emit(Event::HistoryPageFailed {
+                chat: chat.clone(),
+                generation,
+                older: before.is_some(),
+                error: crate::i18n::gettext(self.locale, "Could not read the chat: {error}")
                     .replace("{error}", &error.to_string()),
-            )),
+            }),
         }
     }
 
@@ -12719,8 +12893,12 @@ impl Worker {
     /// resident window whose newest pages were evicted. Mirrors
     /// `send_page` in the other direction, including the privacy
     /// withhold while private content is withheld.
-    fn send_newer_page(&mut self, chat: &ChatId, after: Option<super::PageKey>) {
-        if self.withhold(WithheldPage::NewerPage(chat.clone(), after.clone())) {
+    fn send_newer_page(&mut self, chat: &ChatId, after: Option<super::PageKey>, generation: u64) {
+        if self.withhold(WithheldPage::NewerPage(
+            chat.clone(),
+            after.clone(),
+            generation,
+        )) {
             return;
         }
         match self.archive.messages_after(
@@ -12738,14 +12916,17 @@ impl Worker {
                 }
                 self.emit(Event::NewerMessages {
                     chat: chat.clone(),
+                    generation,
                     messages,
                     complete,
                 });
             }
-            Err(error) => self.emit(Event::Error(
-                crate::i18n::gettext(self.locale, "Could not read the chat: {error}")
+            Err(error) => self.emit(Event::NewerMessagesFailed {
+                chat: chat.clone(),
+                generation,
+                error: crate::i18n::gettext(self.locale, "Could not read the chat: {error}")
                     .replace("{error}", &error.to_string()),
-            )),
+            }),
         }
     }
 
@@ -12763,17 +12944,19 @@ impl Worker {
         true
     }
 
-    fn load_until(&mut self, chat: ChatId, id: String, before: super::PageKey) {
+    fn load_until(&mut self, chat: ChatId, id: String, before: super::PageKey, generation: u64) {
         if self.withhold(WithheldPage::Until(
             chat.clone(),
             id.clone(),
             before.clone(),
+            generation,
         )) {
             return;
         }
         let Ok(Some(target)) = self.archive.message(&chat, &id) else {
             self.emit(Event::HistoryUnavailable {
                 chat: chat.clone(),
+                generation,
                 error: crate::i18n::gettext(
                     self.locale,
                     "This message is not stored on this computer",
@@ -12790,8 +12973,9 @@ impl Worker {
                 for message in &mut messages {
                     self.polish(message);
                 }
-                self.emit(Event::Messages {
+                self.emit(Event::HistoryPage {
                     chat,
+                    generation,
                     messages,
                     older: true,
                     complete: false,
@@ -12802,6 +12986,7 @@ impl Worker {
             // request hears why.
             Err(error) => self.emit(Event::HistoryUnavailable {
                 chat,
+                generation,
                 error: crate::i18n::gettext(self.locale, "Could not read the chat: {error}")
                     .replace("{error}", &error.to_string()),
             }),
@@ -13404,6 +13589,7 @@ impl Worker {
                 name,
             );
             let locale = self.locale;
+            let session_generation = self.privacy_generation;
 
             tokio::spawn(async move {
                 let outcome = async {
@@ -13464,6 +13650,7 @@ impl Worker {
                         // Stamped now, after the one before it, so it sorts after it.
                         row.timestamp = crate::util::now();
                         let _ = commands.send(Command::Outbound {
+                            session_generation,
                             chat,
                             row: Box::new(row),
                             raw,
@@ -13545,6 +13732,7 @@ impl Worker {
             String::new(),
         );
         let locale = self.locale;
+        let session_generation = self.privacy_generation;
 
         tokio::spawn(async move {
             let outcome = async {
@@ -13597,6 +13785,7 @@ impl Worker {
                     // Stamped now, after the one before it, so it sorts after it.
                     row.timestamp = crate::util::now();
                     let _ = commands.send(Command::Outbound {
+                        session_generation,
                         chat,
                         row: Box::new(row),
                         raw,
@@ -13648,6 +13837,7 @@ impl Worker {
         let dir = self.dirs.media_cache_dir();
         let me = self.me();
         let locale = self.locale;
+        let session_generation = self.privacy_generation;
 
         tokio::spawn(async move {
             let outcome = async {
@@ -13670,6 +13860,7 @@ impl Worker {
                 Ok((mut row, raw)) => {
                     row.quoted = shown;
                     let _ = commands.send(Command::Outbound {
+                        session_generation,
                         chat,
                         row: Box::new(row),
                         raw,
@@ -13746,7 +13937,10 @@ impl Worker {
                         pending_id,
                         attempt,
                         error: refusal_error_text(self.locale, reason),
-                        retryable: true,
+                        retryable: !matches!(
+                            reason,
+                            Refusal::QuoteUnavailable | Refusal::UnsupportedViewOnce
+                        ),
                     });
                 } else {
                     self.refuse(chat, quoting, Unsent::Sticker, reason);
@@ -13790,17 +13984,31 @@ impl Worker {
         let dir = self.dirs.media_cache_dir();
         let me = self.me();
         let locale = self.locale;
+        let session_generation = self.privacy_generation;
+        let cancel = self.register_provisional_cancel(&pending_id, attempt);
 
         tokio::spawn(async move {
+            let cancelled = || {
+                cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+            };
             let outcome = async {
+                if cancelled() {
+                    return Err(UploadTaskError::from(UPLOAD_CANCELLED.to_owned()));
+                }
                 let bytes = crate::upload_limits::read_file_bounded_async(
                     &path,
                     crate::upload_limits::UploadLimit::Attachment,
                 )
                 .await
                 .map_err(UploadTaskError::from_read)?;
+                if cancelled() {
+                    return Err(UploadTaskError::from(UPLOAD_CANCELLED.to_owned()));
+                }
                 if let Some(pid) = &pending_id {
                     let _ = commands.send(Command::ProvisionalStage {
+                        session_generation,
                         chat: chat.clone(),
                         pending_id: pid.clone(),
                         attempt,
@@ -13808,14 +14016,27 @@ impl Worker {
                     });
                 }
                 let prepared = prepare_sticker(&client, bytes).await?;
+                if cancelled() {
+                    return Err(UploadTaskError::from(UPLOAD_CANCELLED.to_owned()));
+                }
                 quoted_outbound(&client, &chat, &me, &dir, prepared, None, Vec::new(), quote)
                     .await
                     .map_err(UploadTaskError::from)
             }
             .await;
+            if cancelled() {
+                if let Ok((row, _)) = outcome
+                    && let Some(path) = row.content.media().and_then(|media| media.path.as_ref())
+                    && path.starts_with(&dir)
+                {
+                    let _ = tokio::fs::remove_file(path).await;
+                }
+                return;
+            }
             match outcome {
                 Ok((row, raw)) => {
                     let _ = commands.send(Command::Outbound {
+                        session_generation,
                         chat,
                         row: Box::new(row),
                         raw,
@@ -13835,6 +14056,7 @@ impl Worker {
                     };
                     if let Some(pending_id) = pending_id {
                         let _ = commands.send(Command::ProvisionalFailed {
+                            session_generation,
                             chat,
                             pending_id,
                             attempt,
@@ -13871,7 +14093,10 @@ impl Worker {
                         pending_id,
                         attempt,
                         error: refusal_error_text(self.locale, reason),
-                        retryable: true,
+                        retryable: !matches!(
+                            reason,
+                            Refusal::QuoteUnavailable | Refusal::UnsupportedViewOnce
+                        ),
                     });
                 } else {
                     self.refuse(chat, quoting, Unsent::Gif, reason);
@@ -13897,9 +14122,19 @@ impl Worker {
         let dir = self.dirs.media_cache_dir();
         let me = self.me();
         let locale = self.locale;
+        let session_generation = self.privacy_generation;
+        let cancel = self.register_provisional_cancel(&pending_id, attempt);
 
         tokio::spawn(async move {
+            let cancelled = || {
+                cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+            };
             let outcome = async {
+                if cancelled() {
+                    return Err(UploadTaskError::from(UPLOAD_CANCELLED.to_owned()));
+                }
                 let url = gif.mp4.clone();
                 let bytes = tokio::task::spawn_blocking(move || {
                     let mut response = crate::proxy::agent()
@@ -13916,8 +14151,12 @@ impl Worker {
                 })
                 .await
                 .map_err(|error| UploadTaskError::from(error.to_string()))??;
+                if cancelled() {
+                    return Err(UploadTaskError::from(UPLOAD_CANCELLED.to_owned()));
+                }
                 if let Some(pid) = &pending_id {
                     let _ = commands.send(Command::ProvisionalStage {
+                        session_generation,
                         chat: chat.clone(),
                         pending_id: pid.clone(),
                         attempt,
@@ -13926,6 +14165,9 @@ impl Worker {
                 }
                 let mut prepared =
                     prepare_media(&client, bytes, "video/mp4", None, true, None, None).await?;
+                if cancelled() {
+                    return Err(UploadTaskError::from(UPLOAD_CANCELLED.to_owned()));
+                }
                 if let Content::Video { media, .. } = &mut prepared.content {
                     media.width = Some(gif.width);
                     media.height = Some(gif.height);
@@ -13939,9 +14181,19 @@ impl Worker {
                     .map_err(UploadTaskError::from)
             }
             .await;
+            if cancelled() {
+                if let Ok((row, _)) = outcome
+                    && let Some(path) = row.content.media().and_then(|media| media.path.as_ref())
+                    && path.starts_with(&dir)
+                {
+                    let _ = tokio::fs::remove_file(path).await;
+                }
+                return;
+            }
             match outcome {
                 Ok((row, raw)) => {
                     let _ = commands.send(Command::Outbound {
+                        session_generation,
                         chat,
                         row: Box::new(row),
                         raw,
@@ -13961,6 +14213,7 @@ impl Worker {
                     };
                     if let Some(pending_id) = pending_id {
                         let _ = commands.send(Command::ProvisionalFailed {
+                            session_generation,
                             chat,
                             pending_id,
                             attempt,
@@ -14002,7 +14255,10 @@ impl Worker {
                         pending_id,
                         attempt,
                         error: refusal_error_text(self.locale, reason),
-                        retryable: true,
+                        retryable: !matches!(
+                            reason,
+                            Refusal::QuoteUnavailable | Refusal::UnsupportedViewOnce
+                        ),
                     });
                 } else {
                     self.refuse(chat, quoting, Unsent::Gif, reason);
@@ -14010,7 +14266,10 @@ impl Worker {
                 return;
             }
         };
-        if let Err(rejection) = crate::upload_limits::validate_existing_file(&path, false) {
+        if let Err(rejection) = crate::upload_limits::validate_existing_path_limit(
+            &path,
+            crate::upload_limits::UploadLimit::InlineGif,
+        ) {
             let error = crate::util::format_upload_limit_rejection(self.locale, &rejection);
             if let Some(pending_id) = pending_id {
                 self.emit(Event::ProvisionalFailed {
@@ -14043,19 +14302,23 @@ impl Worker {
         let dir = self.dirs.media_cache_dir();
         let me = self.me();
         let locale = self.locale;
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if let Some(pid) = &pending_id {
-            self.local_gif_cancellations
-                .insert((pid.clone(), attempt), Arc::clone(&cancel));
-        }
+        let session_generation = self.privacy_generation;
+        let cancel = self
+            .register_provisional_cancel(&pending_id, attempt)
+            .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
 
         tokio::spawn(async move {
             let outcome = async {
-                let converted = super::local_gif::convert_file_to_mp4(&path, &dir, cancel)
-                    .await
-                    .map_err(|error| UploadTaskError::from_local_gif(locale, &path, &error))?;
+                let converted =
+                    super::local_gif::convert_file_to_mp4(&path, &dir, Arc::clone(&cancel))
+                        .await
+                        .map_err(|error| UploadTaskError::from_local_gif(locale, &path, &error))?;
+                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(UploadTaskError::from(UPLOAD_CANCELLED.to_owned()));
+                }
                 if let Some(pid) = &pending_id {
                     let _ = commands.send(Command::ProvisionalStage {
+                        session_generation,
                         chat: chat.clone(),
                         pending_id: pid.clone(),
                         attempt,
@@ -14063,6 +14326,9 @@ impl Worker {
                     });
                 }
                 let prepared = prepare_converted_gif(&client, converted, None).await?;
+                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(UploadTaskError::from(UPLOAD_CANCELLED.to_owned()));
+                }
                 quoted_outbound(
                     &client, &chat, &me, &dir, prepared, caption, mentions, quote,
                 )
@@ -14070,9 +14336,19 @@ impl Worker {
                 .map_err(UploadTaskError::from)
             }
             .await;
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                if let Ok((row, _)) = outcome
+                    && let Some(path) = row.content.media().and_then(|media| media.path.as_ref())
+                    && path.starts_with(&dir)
+                {
+                    let _ = tokio::fs::remove_file(path).await;
+                }
+                return;
+            }
             match outcome {
                 Ok((row, raw)) => {
                     let _ = commands.send(Command::Outbound {
+                        session_generation,
                         chat,
                         row: Box::new(row),
                         raw,
@@ -14092,6 +14368,7 @@ impl Worker {
                     };
                     if let Some(pending_id) = pending_id {
                         let _ = commands.send(Command::ProvisionalFailed {
+                            session_generation,
                             chat,
                             pending_id,
                             attempt,
@@ -14110,7 +14387,26 @@ impl Worker {
         });
     }
 
+    /// Registers a per-attempt cancellation flag for an active provisional send,
+    /// pruning stale already-cancelled flags if the map grows large.
+    fn register_provisional_cancel(
+        &mut self,
+        pending_id: &Option<String>,
+        attempt: u64,
+    ) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        let pid = pending_id.as_ref()?;
+        if self.provisional_cancellations.len() >= 512 {
+            self.provisional_cancellations
+                .retain(|_, flag| !flag.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.provisional_cancellations
+            .insert((pid.clone(), attempt), Arc::clone(&flag));
+        Some(flag)
+    }
+
     /// Archives and sends an uploaded attachment message, then resolves its turn.
+    #[allow(clippy::too_many_arguments)]
     fn outbound(
         &mut self,
         chat: ChatId,
@@ -14119,7 +14415,11 @@ impl Worker {
         turn: Option<SendTurn>,
         pending_id: Option<String>,
         attempt: u64,
+        session_generation: u64,
     ) {
+        if session_generation != self.privacy_generation {
+            return;
+        }
         let done = match turn {
             // Staged before a sign-out: the account it was meant for is gone.
             // Dropping `done` lets the next one in line go.
@@ -14174,8 +14474,21 @@ impl Worker {
         let expiration = self.apply_ephemeral(&chat, &mut message);
         let raw = attachment_archive_raw(&message);
         let id = row.id.clone();
+        let media_path = row.content.media().and_then(|media| media.path.clone());
+        let is_provisional = pending_id.is_some();
         if !self.store_message_reconciling(row, Some(raw), None, pending_id.map(|id| (id, attempt)))
         {
+            if let Some(path) = media_path
+                && path.starts_with(self.dirs.media_cache_dir())
+                && matches!(self.archive.file_in_use(&path), Ok(false))
+            {
+                self.drop_cached_media(&[path]);
+            }
+            if !is_provisional {
+                self.emit(Event::Error(
+                    crate::i18n::gettext(self.locale, "Could not save message.").into_owned(),
+                ));
+            }
             return;
         }
         tokio::spawn(send_outgoing(
@@ -15880,18 +16193,21 @@ impl UploadTaskError {
         error: &super::local_gif::LocalGifError,
     ) -> Self {
         match error {
-            super::local_gif::LocalGifError::FileTooLarge
-            | super::local_gif::LocalGifError::OutputTooLarge => {
-                let actual_bytes = std::fs::metadata(path)
-                    .map_or(super::local_gif::MAX_INPUT_BYTES + 1, |m| m.len());
+            super::local_gif::LocalGifError::FileTooLarge(actual_bytes) => {
                 Self(crate::upload_limits::UploadFailure::LocalTooLarge(
                     crate::upload_limits::UploadLimitRejection {
                         limit: crate::upload_limits::UploadLimit::InlineGif,
                         file_name: crate::upload_limits::safe_file_name(path),
-                        actual_bytes,
+                        actual_bytes: *actual_bytes,
                         max_bytes: crate::upload_limits::UploadLimit::InlineGif.max_bytes(),
                     },
                 ))
+            }
+            super::local_gif::LocalGifError::OutputTooLarge => {
+                Self(crate::upload_limits::UploadFailure::Other {
+                    message: local_gif_error_text(locale, error),
+                    retryable: false,
+                })
             }
             other => Self(crate::upload_limits::UploadFailure::Other {
                 message: local_gif_error_text(locale, other),
@@ -16103,7 +16419,7 @@ fn local_gif_error_text(
         super::local_gif::LocalGifError::NotGif => {
             crate::i18n::gettext(locale, "File is not a valid GIF image.").into_owned()
         }
-        super::local_gif::LocalGifError::FileTooLarge => crate::i18n::gettext(
+        super::local_gif::LocalGifError::FileTooLarge(_) => crate::i18n::gettext(
             locale,
             "GIF exceeds the 16 MiB inline limit; send it as a document instead.",
         )
@@ -16207,16 +16523,13 @@ async fn prepare_media(
                 .map(|(dir, _)| dir.to_path_buf())
                 .unwrap_or_else(std::env::temp_dir);
             let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let deadline = Instant::now() + super::local_gif::CONVERSION_TIMEOUT;
-            let converted = tokio::task::spawn_blocking(move || {
-                super::local_gif::convert_bytes_to_mp4(&bytes, &temp_dir, &cancel, Some(deadline))
-            })
-            .await
-            .map_err(|error| UploadTaskError::from(error.to_string()))?
-            .map_err(|error| {
-                let synthetic = PathBuf::from(file_name.unwrap_or("animation.gif"));
-                UploadTaskError::from_local_gif(locale, &synthetic, &error)
-            })?;
+            let converted =
+                super::local_gif::convert_bytes_to_mp4_admitted(bytes, temp_dir, cancel)
+                    .await
+                    .map_err(|error| {
+                        let synthetic = PathBuf::from(file_name.unwrap_or("animation.gif"));
+                        UploadTaskError::from_local_gif(locale, &synthetic, &error)
+                    })?;
             prepare_converted_gif(client, converted, uploading).await
         }
         crate::upload_limits::SniffedMedia::Video {
@@ -20161,22 +20474,22 @@ mod tests {
             worker.archive.insert_message(&row, None).unwrap();
         }
         unconfirmed(&mut worker);
-        worker.load_chat(GROUP.into(), None);
-        worker.load_chat(GROUP.into(), Some((300, "third".into())));
-        worker.load_until(GROUP.into(), "first".into(), (200, "second".into()));
+        worker.load_chat(GROUP.into(), None, 0);
+        worker.load_chat(GROUP.into(), Some((300, "third".into())), 0);
+        worker.load_until(GROUP.into(), "first".into(), (200, "second".into()), 0);
         // Asking twice keeps one read.
-        worker.load_chat(GROUP.into(), None);
+        worker.load_chat(GROUP.into(), None, 0);
         assert!(
             !events
                 .try_iter()
-                .any(|event| matches!(event, Event::Messages { .. })),
+                .any(|event| matches!(event, Event::Messages { .. } | Event::HistoryPage { .. })),
             "nothing private is sent while lock state is unknown"
         );
         worker.preferences_recovered(0, false, false);
         let pages: Vec<(Vec<String>, bool)> = events
             .try_iter()
             .filter_map(|event| match event {
-                Event::Messages {
+                Event::HistoryPage {
                     chat,
                     messages,
                     older,
@@ -20256,12 +20569,16 @@ mod tests {
             ("first", "Could not read the chat"),
             ("gone", "This message is not stored on this computer"),
         ] {
-            worker.load_until(GROUP.into(), id.into(), (300, "third".into()));
+            worker.load_until(GROUP.into(), id.into(), (300, "third".into()), 0);
             let answer: Vec<String> = events
                 .try_iter()
                 .filter_map(|event| match event {
-                    Event::Messages { chat, .. } if chat == GROUP => Some("page".to_owned()),
-                    Event::HistoryUnavailable { chat, error } if chat == GROUP => Some(error),
+                    Event::Messages { chat, .. } | Event::HistoryPage { chat, .. }
+                        if chat == GROUP =>
+                    {
+                        Some("page".to_owned())
+                    }
+                    Event::HistoryUnavailable { chat, error, .. } if chat == GROUP => Some(error),
                     Event::Error(error) => Some(format!("separate error: {error}")),
                     _ => None,
                 })
@@ -21382,7 +21699,15 @@ mod tests {
                 Some("Original")
             );
             let id = row.id.clone();
-            worker.outbound(row.chat.clone(), row, raw.encode_to_vec(), None, None, 0);
+            worker.outbound(
+                row.chat.clone(),
+                row,
+                raw.encode_to_vec(),
+                None,
+                None,
+                0,
+                worker.privacy_generation,
+            );
             let archived = wa::Message::decode_from_slice(
                 &worker
                     .archive
@@ -21510,6 +21835,7 @@ mod tests {
                 None,
                 None,
                 0,
+                worker.privacy_generation,
             );
             let archived = wa::Message::decode_from_slice(
                 &worker
@@ -24042,7 +24368,7 @@ mod receipt_tests {
             early: Default::default(),
             link_watch: Default::default(),
             forward_queue: None,
-            local_gif_cancellations: HashMap::new(),
+            provisional_cancellations: HashMap::new(),
         };
         worker.archive.set_meta("me_pn", ME).unwrap();
         (worker, events_rx, inbox, wa_events)
@@ -25866,7 +26192,7 @@ mod receipt_tests {
         );
         worker.store_message(own_message("plain", 101), None, None);
         assert!(changes(&events).is_empty(), "text without a link");
-        worker.send_page(&PEER.to_owned(), None);
+        worker.send_page(&PEER.to_owned(), None, 0);
         worker.emit_message(PEER, "photo");
         worker.store_plain_reaction(
             PEER,
@@ -28417,6 +28743,7 @@ mod receipt_tests {
             ),
             (
                 Command::StickerMade {
+                    session_generation: 0,
                     result: Ok("/fixture/made-sticker.webp".into()),
                     chat: Some(PEER.into()),
                     quoting: quoting.clone(),
@@ -28525,6 +28852,7 @@ mod receipt_tests {
             None,
             Some("local-pending-7".into()),
             2,
+            worker.privacy_generation,
         );
         tokio::task::yield_now().await;
 
@@ -28592,6 +28920,7 @@ mod receipt_tests {
             None,
             Some("local-pending-8".into()),
             1,
+            worker.privacy_generation,
         );
         tokio::task::yield_now().await;
 
@@ -28646,6 +28975,128 @@ mod receipt_tests {
         let rows = worker.archive.messages(&chat, None, 50).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, Delivery::Failed);
+    }
+
+    #[tokio::test]
+    async fn stale_session_media_completions_are_rejected_without_archive_or_send() {
+        let (mut worker, events, mut commands, _) = receipt_tests::worker();
+        let directory = tempfile::tempdir().unwrap();
+        let store = whatsapp_rust::store::SqliteStore::open(
+            directory.path().join("session.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let bot = Bot::builder().with_backend(store).build().await.unwrap();
+        worker.client = Some(bot.client());
+        worker.archive.ensure_chat(PEER, "Peer").unwrap();
+
+        let chat: ChatId = PEER.into();
+        let stale_generation = worker.privacy_generation;
+        // Simulate account logout/relink bumping session generation before in-flight tasks finish.
+        worker.privacy_generation = stale_generation.wrapping_add(1);
+
+        let row = own_message("stale-outbound-1", 501);
+        let raw = wa::Message::text("stale-media").encode_to_vec();
+        worker
+            .handle_command(Command::Outbound {
+                session_generation: stale_generation,
+                chat: chat.clone(),
+                row: Box::new(row),
+                raw,
+                turn: None,
+                pending_id: Some("pending-stale-1".into()),
+                attempt: 1,
+            })
+            .await;
+        worker
+            .handle_command(Command::ProvisionalStage {
+                session_generation: stale_generation,
+                chat: chat.clone(),
+                pending_id: "pending-stale-1".into(),
+                attempt: 1,
+                stage: crate::model::ProvisionalStage::Uploading,
+            })
+            .await;
+        worker
+            .handle_command(Command::ProvisionalFailed {
+                session_generation: stale_generation,
+                chat: chat.clone(),
+                pending_id: "pending-stale-1".into(),
+                attempt: 1,
+                error: "stale failure".into(),
+                retryable: true,
+            })
+            .await;
+        worker
+            .handle_command(Command::StickerMade {
+                session_generation: stale_generation,
+                result: Ok(directory.path().join("stale-sticker.webp")),
+                chat: Some(chat.clone()),
+                quoting: None,
+            })
+            .await;
+        tokio::task::yield_now().await;
+
+        assert!(
+            worker.archive.messages(&chat, None, 50).unwrap().is_empty(),
+            "stale session completions must never write to the current account archive"
+        );
+        assert!(worker.awaiting_ack.is_empty());
+        assert!(commands.try_recv().is_err());
+        let emitted: Vec<_> = events.try_iter().collect();
+        assert!(
+            emitted.is_empty(),
+            "stale session events must not reach UI: {emitted:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_provisional_outbound_reports_error_and_drops_orphan_cache_on_archive_rejection() {
+        let (mut worker, events, mut commands, _) = worker();
+        let directory = tempfile::tempdir().unwrap();
+        let store = whatsapp_rust::store::SqliteStore::open(
+            directory.path().join("session.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let bot = Bot::builder().with_backend(store).build().await.unwrap();
+        worker.client = Some(bot.client());
+        worker.archive.ensure_chat(PEER, "Peer").unwrap();
+        worker.archive.set_query_only(true);
+
+        let cache = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache).unwrap();
+        let orphan = cache.join("orphan-rejected.jpg");
+        std::fs::write(&orphan, b"jpeg-bytes").unwrap();
+
+        let chat: ChatId = PEER.into();
+        let mut row = own_message("non-prov-reject-1", 502);
+        let mut media_info = media(None, None, None, None);
+        media_info.path = Some(orphan.clone());
+        row.content = Content::Image {
+            motion: None,
+            caption: None,
+            media: media_info,
+        };
+        let raw = wa::Message::text("non-prov").encode_to_vec();
+        worker.outbound(
+            chat.clone(),
+            row,
+            raw,
+            None,
+            None,
+            0,
+            worker.privacy_generation,
+        );
+        tokio::task::yield_now().await;
+
+        assert!(!orphan.exists(), "orphan cache file should be cleaned up");
+        assert!(commands.try_recv().is_err());
+        let emitted: Vec<_> = events.try_iter().collect();
+        assert!(
+            emitted.iter().any(|e| matches!(e, Event::Error(_))),
+            "non-provisional caller must see an error when archive rejects: {emitted:?}"
+        );
     }
 
     #[test]
@@ -28734,10 +29185,10 @@ mod receipt_tests {
         {
             let (mut worker, _, _, _) = worker();
             worker
-                .local_gif_cancellations
+                .provisional_cancellations
                 .insert(("local-pending-1".into(), 1), Arc::clone(&flag1));
             worker
-                .local_gif_cancellations
+                .provisional_cancellations
                 .insert(("local-pending-2".into(), 1), Arc::clone(&flag2));
 
             worker
@@ -28751,6 +29202,114 @@ mod receipt_tests {
         }
         // Dropping Worker sets remaining active conversion cancellation flags.
         assert!(flag2.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn cancel_provisional_blocks_queued_outbound_and_stage_before_transmission() {
+        let (mut worker, events, mut commands, _) = receipt_tests::worker();
+        let directory = tempfile::tempdir().unwrap();
+        let store = whatsapp_rust::store::SqliteStore::open(
+            directory.path().join("session.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let bot = Bot::builder().with_backend(store).build().await.unwrap();
+        worker.client = Some(bot.client());
+        worker.archive.ensure_chat(PEER, "Peer").unwrap();
+
+        let chat: ChatId = PEER.into();
+        let cache = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache).unwrap();
+        let cached = cache.join("cancelled-provisional.webp");
+        std::fs::write(&cached, b"webp-bytes").unwrap();
+
+        let pid: String = "pending-cancel-1".into();
+        let flag = worker
+            .register_provisional_cancel(&Some(pid.clone()), 1)
+            .expect("registers flag");
+        // User cancels before queued stage/outbound commands run on the worker.
+        worker
+            .handle_command(Command::CancelProvisional {
+                pending_id: pid.clone(),
+                attempt: 1,
+            })
+            .await;
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+
+        let mut row = own_message("server-after-cancel", 510);
+        let mut media_info = media(None, None, None, None);
+        media_info.path = Some(cached.clone());
+        row.content = Content::Sticker {
+            media: media_info,
+            animated: false,
+            audio: None,
+        };
+        worker
+            .handle_command(Command::ProvisionalStage {
+                session_generation: worker.privacy_generation,
+                chat: chat.clone(),
+                pending_id: pid.clone(),
+                attempt: 1,
+                stage: crate::model::ProvisionalStage::Uploading,
+            })
+            .await;
+        worker
+            .handle_command(Command::Outbound {
+                session_generation: worker.privacy_generation,
+                chat: chat.clone(),
+                row: Box::new(row),
+                raw: wa::Message::text("never-send").encode_to_vec(),
+                turn: None,
+                pending_id: Some(pid.clone()),
+                attempt: 1,
+            })
+            .await;
+        tokio::task::yield_now().await;
+
+        assert!(
+            worker.archive.messages(&chat, None, 50).unwrap().is_empty(),
+            "cancelled provisional item must never enter archive"
+        );
+        assert!(worker.awaiting_ack.is_empty());
+        assert!(commands.try_recv().is_err());
+        assert!(
+            !cached.exists(),
+            "cancelled cached media should be cleaned up"
+        );
+        assert!(events.try_iter().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn read_only_chat_fails_provisional_send_instead_of_leaving_pending() {
+        let (mut worker, events, _, _) = receipt_tests::worker();
+        let group: ChatId = "120363000000000001@g.us".into();
+        worker.archive.ensure_chat(&group, "Announcement").unwrap();
+        worker
+            .archive
+            .set_group_info(&group, Some("Announcement"), &[], true)
+            .unwrap();
+
+        worker
+            .handle_command(Command::SendSticker {
+                chat: group.clone(),
+                path: PathBuf::from("ro-sticker.webp"),
+                quoting: None,
+                pending_id: Some("ro-pending-1".into()),
+                attempt: 1,
+            })
+            .await;
+
+        let emitted: Vec<_> = events.try_iter().collect();
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            Event::ProvisionalFailed {
+                chat,
+                pending_id,
+                attempt: 1,
+                retryable: false,
+                ..
+            } if chat == &group && pending_id == "ro-pending-1"
+        )));
     }
 
     #[tokio::test]
@@ -31449,7 +32008,15 @@ mod send_order_tests {
         let mut next = next.unwrap();
         let row = crate::archive::tests::message(&chat, "attachment", 100, true);
         // The test worker has no client, so `outbound` gives up and drops `done`.
-        worker.outbound(chat, row, Vec::new(), Some(turn), None, 0);
+        worker.outbound(
+            chat,
+            row,
+            Vec::new(),
+            Some(turn),
+            None,
+            0,
+            worker.privacy_generation,
+        );
         assert!(matches!(next.try_recv(), Err(TryRecvError::Closed)));
     }
 
@@ -31476,7 +32043,15 @@ mod send_order_tests {
             caption: None,
             media: attachment,
         };
-        worker.outbound(chat.clone(), row, Vec::new(), Some(turn), None, 0);
+        worker.outbound(
+            chat.clone(),
+            row,
+            Vec::new(),
+            Some(turn),
+            None,
+            0,
+            worker.privacy_generation,
+        );
         assert!(matches!(next.try_recv(), Err(TryRecvError::Closed)));
         assert!(
             worker
@@ -31502,7 +32077,15 @@ mod send_order_tests {
         let (_, turn) = worker.send_turn(&chat);
         let gate = turn.gate.clone();
         let row = crate::archive::tests::message(&chat, "attachment", 100, true);
-        worker.outbound(chat, row, Vec::new(), Some(turn), None, 0);
+        worker.outbound(
+            chat,
+            row,
+            Vec::new(),
+            Some(turn),
+            None,
+            0,
+            worker.privacy_generation,
+        );
         assert!(!gate.cancel());
         assert!(!gate.is_cancelled());
     }
@@ -31516,7 +32099,15 @@ mod send_order_tests {
         let mut next = next.unwrap();
         worker.privacy_generation = worker.privacy_generation.wrapping_add(1);
         let row = crate::archive::tests::message(&chat, "attachment", 100, true);
-        worker.outbound(chat.clone(), row, Vec::new(), Some(turn), None, 0);
+        worker.outbound(
+            chat.clone(),
+            row,
+            Vec::new(),
+            Some(turn),
+            None,
+            0,
+            worker.privacy_generation,
+        );
         assert!(matches!(next.try_recv(), Err(TryRecvError::Closed)));
         // Dropped before the connection is looked at, so nothing is reported.
         assert!(
@@ -32390,5 +32981,101 @@ mod extended_poll_tests {
         let mut message = wa::Message::default();
         message.poll_creation_message_v5 = MessageField::some(poll());
         assert!(matches!(classify(&message), Some(Content::Poll { .. })));
+    }
+}
+
+#[cfg(test)]
+mod local_gif_upload_error_tests {
+    use super::*;
+
+    #[test]
+    fn output_too_large_is_non_retryable_and_distinct_from_input_too_large() {
+        let output_err = UploadTaskError::from_local_gif(
+            crate::i18n::Locale::English,
+            Path::new("tiny.gif"),
+            &super::super::local_gif::LocalGifError::OutputTooLarge,
+        );
+        assert!(
+            matches!(
+                output_err.0,
+                crate::upload_limits::UploadFailure::Other {
+                    retryable: false,
+                    ..
+                }
+            ),
+            "expected non-retryable Other failure, got {:?}",
+            output_err.0
+        );
+        let (msg, retryable) = output_err.into_localized(crate::i18n::Locale::English);
+        assert!(!retryable);
+        assert!(msg.contains("Converted GIF"));
+
+        let input_err = UploadTaskError::from_local_gif(
+            crate::i18n::Locale::English,
+            Path::new("nonexistent-big.gif"),
+            &super::super::local_gif::LocalGifError::FileTooLarge(20_000_000),
+        );
+        assert!(matches!(
+            input_err.0,
+            crate::upload_limits::UploadFailure::LocalTooLarge(ref rejection)
+                if rejection.actual_bytes == 20_000_000
+        ));
+    }
+
+    #[test]
+    fn revoked_quote_provisional_sticker_fails_non_retryably() {
+        let (mut worker, events, _, _) = super::receipt_tests::worker();
+        worker.send_sticker(
+            "1@s.whatsapp.net".to_owned(),
+            PathBuf::from("missing.webp"),
+            Some(crate::model::ReplyTarget {
+                id: "revoked-msg".to_owned(),
+                chat: None,
+            }),
+            Some("pending-1".to_owned()),
+            1,
+        );
+        let failed = std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+            Event::ProvisionalFailed {
+                pending_id,
+                retryable,
+                ..
+            } => Some((pending_id, retryable)),
+            _ => None,
+        });
+        assert_eq!(failed, Some(("pending-1".to_owned(), false)));
+    }
+
+    #[test]
+    fn learn_lid_keeps_full_name_and_first_name_atomic() {
+        let (mut worker, _, _, _) = super::receipt_tests::worker();
+        worker.contacts.insert(
+            "15550001@s.whatsapp.net".to_owned(),
+            Contact {
+                id: "15550001@s.whatsapp.net".to_owned(),
+                full_name: Some("Alice".to_owned()),
+                first_name: None,
+                push_name: None,
+                saved: true,
+            },
+        );
+        worker.contacts.insert(
+            "999001@lid".to_owned(),
+            Contact {
+                id: "999001@lid".to_owned(),
+                full_name: Some("Old Alias".to_owned()),
+                first_name: Some("WrongFirst".to_owned()),
+                push_name: Some("Push".to_owned()),
+                saved: false,
+            },
+        );
+        worker.learn_lid("999001", "15550001");
+        let merged = worker.contacts.get("15550001@s.whatsapp.net").unwrap();
+        assert_eq!(merged.full_name.as_deref(), Some("Alice"));
+        assert_eq!(
+            merged.first_name, None,
+            "first_name from another contact record must not attach to existing full_name"
+        );
+        assert_eq!(merged.push_name.as_deref(), Some("Push"));
     }
 }

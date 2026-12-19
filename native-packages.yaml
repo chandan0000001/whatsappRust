@@ -26,7 +26,7 @@ libraries:
 nfpm:
   name: whatsappRust
   maintainer: Carmine Paolino <carmine@paolino.me>
-  homepage: https://github.com/chandan0000001/whatsappRust
+  homepage: https://github.com/chandanpersonal01/whatsappRust
   description: Fast native WhatsApp client
   license: MIT
   provides: [fastsapp]
@@ -45,8 +45,8 @@ nfpm:
     dst: "/usr/share/doc/whatsappRust/README.md"
     file_info:
       mode: 420
-  - src: "@PAYLOAD@/whatsappRust-v@VERSION@-@TARGET@/packaging/applications/whatsappRust.desktop"
-    dst: "/usr/share/applications/whatsappRust.desktop"
+  - src: "@PAYLOAD@/whatsappRust-v@VERSION@-@TARGET@/packaging/applications/io.github.chandan0000001.whatsappRust.desktop"
+    dst: "/usr/share/applications/io.github.chandan0000001.whatsappRust.desktop"
     file_info:
       mode: 420
   - src: "@PAYLOAD@/whatsappRust-v@VERSION@-@TARGET@/packaging/icons/whatsappRust.svg"
@@ -186,7 +186,13 @@ targets:
       local: dist/whatsappRust-v@VERSION@-aarch64-unknown-linux-gnu.tar.gz
       release_asset: whatsappRust-v@VERSION@-aarch64-unknown-linux-gnu.tar.gz
 release:
-  repository: crmne/whatsappRust
+  # The fork owner (repository transferred chandan0000001 ->
+  # chandanpersonal01 in Phase 26D). PR packaging runs do not
+  # download a fixture release (see packaging.yml): upstream's
+  # v0.13.1 assets are named zapfast-* and can never satisfy this
+  # fork's whatsappRust-* asset names. This repository is used
+  # only when a real fork version is passed for release packaging.
+  repository: chandanpersonal01/whatsappRust
   checksums: checksums.txt
   prereleases: true
 assets:
@@ -201,11 +207,11 @@ assets:
     local: dist/whatsappRust-v@VERSION@-macos-universal.dmg
   SOURCE:
     file: whatsappRust-@VERSION@.tar.gz
-    url: https://github.com/chandan0000001/whatsappRust/archive/refs/tags/v@VERSION@.tar.gz
+    url: https://github.com/chandanpersonal01/whatsappRust/archive/refs/tags/v@VERSION@.tar.gz
     checksummed: false
     local: dist/whatsappRust-@VERSION@.tar.gz
 templates:
-  homebrew/whatsappRust.rb: packaging/homebrew/whatsappRust.rb.in
+  homebrew/whatsapprust.rb: packaging/homebrew/whatsappRust.rb.in
   arch/whatsappRust/PKGBUILD: packaging/arch/whatsappRust/PKGBUILD.in
   arch/whatsappRust/whatsappRust.install: packaging/arch/whatsappRust.install
   arch/whatsappRust-bin/PKGBUILD: packaging/arch/whatsappRust-bin/PKGBUILD.in
@@ -219,8 +225,9 @@ repositories:
     branch: main
     package_path: Casks
     files:
-      homebrew/whatsappRust.rb: Casks/whatsappRust.rb
-    version_file: Casks/whatsappRust.rb
+      # Homebrew cask tokens are lowercase; the app bundle stays whatsappRust.app.
+      homebrew/whatsapprust.rb: Casks/whatsapprust.rb
+    version_file: Casks/whatsapprust.rb
     version_pattern: 'version "([^"]+)"'
     publish: push
   aur-source:

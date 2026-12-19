@@ -140,12 +140,12 @@ New regression tests added in `src/interaction_motion.rs` (6 tests), `src/app.rs
 ## 10. Maintainer verification instructions
 
 Non-demo release executable:
-`/home/chandan/Desktop/whatsappRust/target/release/whatsappRust`
+`target/release/whatsappRust`
 
 Launch in the isolated test profile (`~/.local/share/whatsappRust-test-profile/default`):
 
 ```sh
-/home/chandan/Desktop/whatsappRust/scripts/run-test-profile.sh /home/chandan/Desktop/whatsappRust/target/release/whatsappRust
+scripts/run-test-profile.sh target/release/whatsappRust
 ```
 
 Suggested checks:

@@ -1,4 +1,4 @@
-print_zapfast_post_install() {
+print_whatsapprust_post_install() {
   cat <<'EOF2'
 whatsappRust setup:
 
@@ -12,14 +12,14 @@ whatsappRust setup:
 
   Colour emoji have a bundled fallback; GIFs play in the app.
 
-Docs: https://github.com/chandan0000001/whatsappRust
+Docs: https://github.com/chandanpersonal01/whatsappRust
 EOF2
 }
 
 post_install() {
-  print_zapfast_post_install
+  print_whatsapprust_post_install
 }
 
 post_upgrade() {
-  print_zapfast_post_install
+  print_whatsapprust_post_install
 }

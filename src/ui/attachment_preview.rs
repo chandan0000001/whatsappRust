@@ -64,6 +64,8 @@ struct StagedInspect {
 struct StagedMeta {
     size: u64,
     kind: StagedKind,
+    is_static_picture: bool,
+    can_toggle_doc: bool,
 }
 
 #[derive(Clone)]
@@ -97,25 +99,31 @@ fn inspect_staged_file(
         return current.state.get().cloned();
     }
     let state = std::sync::Arc::new(std::sync::OnceLock::new());
-    ctx.data_mut(|data| {
-        data.insert_temp(
-            key,
-            StagedInspect {
-                path: path.to_owned(),
-                documents,
-                state: state.clone(),
-            },
-        );
-    });
-    let path = path.to_owned();
-    let ctx = ctx.clone();
-    let _ = std::thread::Builder::new()
+    let path_owned = path.to_owned();
+    let worker_state = state.clone();
+    let worker_ctx = ctx.clone();
+    // Publish the slot only once thread startup succeeds so transient spawn
+    // failures can retry on a later frame instead of sticking on `None`.
+    if std::thread::Builder::new()
         .name("attachment-info".into())
         .spawn(move || {
-            let meta = build_staged_meta(&path, documents, locale);
-            let _ = state.set(meta);
-            ctx.request_repaint();
+            let meta = build_staged_meta(&path_owned, documents, locale);
+            let _ = worker_state.set(meta);
+            worker_ctx.request_repaint();
+        })
+        .is_ok()
+    {
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                key,
+                StagedInspect {
+                    path: path.to_owned(),
+                    documents,
+                    state,
+                },
+            );
         });
+    }
     None
 }
 
@@ -125,6 +133,14 @@ fn build_staged_meta(
     locale: crate::i18n::Locale,
 ) -> StagedMeta {
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let sniffed = crate::upload_limits::sniff_media_file(path);
+    let is_static_picture = matches!(
+        sniffed,
+        Some(crate::upload_limits::SniffedMedia::Image { .. })
+    );
+    let can_toggle_doc = sniffed
+        .as_ref()
+        .is_some_and(crate::upload_limits::SniffedMedia::is_photo_or_video);
     if documents {
         let mime = mime_guess2::from_path(path)
             .first_or_octet_stream()
@@ -132,13 +148,17 @@ fn build_staged_meta(
         return StagedMeta {
             size,
             kind: StagedKind::Document { mime },
+            is_static_picture,
+            can_toggle_doc,
         };
     }
-    match crate::upload_limits::sniff_media_file(path) {
+    match sniffed {
         Some(crate::upload_limits::SniffedMedia::Image { .. })
         | Some(crate::upload_limits::SniffedMedia::Gif) => StagedMeta {
             size,
             kind: StagedKind::Image,
+            is_static_picture,
+            can_toggle_doc,
         },
         Some(crate::upload_limits::SniffedMedia::Video { seconds, h264, .. }) => {
             let poster = crate::animation::poster_from_file(path);
@@ -162,6 +182,8 @@ fn build_staged_meta(
                     playable,
                     poster: poster_image,
                 },
+                is_static_picture: false,
+                can_toggle_doc: true,
             }
         }
         Some(crate::upload_limits::SniffedMedia::InvalidMedia(reason)) => StagedMeta {
@@ -169,6 +191,8 @@ fn build_staged_meta(
             kind: StagedKind::Unsupported {
                 reason: crate::util::format_unsupported_media_error(locale, None, reason),
             },
+            is_static_picture: false,
+            can_toggle_doc: false,
         },
         Some(
             crate::upload_limits::SniffedMedia::Audio { mime }
@@ -176,30 +200,18 @@ fn build_staged_meta(
         ) => StagedMeta {
             size,
             kind: StagedKind::Document { mime },
+            is_static_picture: false,
+            can_toggle_doc: false,
         },
         None => {
-            if Pending::is_picture_file(path) {
-                StagedMeta {
-                    size,
-                    kind: StagedKind::Image,
-                }
-            } else if Pending::is_video_file(path) {
-                StagedMeta {
-                    size,
-                    kind: StagedKind::Video {
-                        seconds: 0,
-                        playable: true,
-                        poster: None,
-                    },
-                }
-            } else {
-                let mime = mime_guess2::from_path(path)
-                    .first_or_octet_stream()
-                    .to_string();
-                StagedMeta {
-                    size,
-                    kind: StagedKind::Document { mime },
-                }
+            let mime = mime_guess2::from_path(path)
+                .first_or_octet_stream()
+                .to_string();
+            StagedMeta {
+                size,
+                kind: StagedKind::Document { mime },
+                is_static_picture: false,
+                can_toggle_doc: false,
             }
         }
     }
@@ -230,12 +242,10 @@ fn poster_texture(
 }
 
 /// Only static photos sent as photos may enter the cropper (GIFs animate inline).
-fn editable(item: &Pending) -> bool {
+fn editable(item: &Pending, meta: Option<&StagedMeta>) -> bool {
     match item {
         Pending::Picture { .. } => true,
-        Pending::File(path) => {
-            Pending::is_picture_file(path) && !crate::backend::local_gif::is_gif_path(path)
-        }
+        Pending::File(_) => meta.is_some_and(|meta| meta.is_static_picture),
         Pending::Document(_) => false,
     }
 }
@@ -282,7 +292,6 @@ fn image(
             let meta = inspect_staged_file(ui.ctx(), staged.id, path, false, locale);
             match meta.as_ref().map(|m| &m.kind) {
                 Some(StagedKind::Image) => Some(widgets::file_image(ui, path)),
-                None if Pending::is_picture_file(path) => Some(widgets::file_image(ui, path)),
                 _ => None,
             }
         }
@@ -451,28 +460,26 @@ fn tile(
             .fit_to_exact_size(rect.size() - Vec2::splat(8.0))
             .corner_radius(4.0)
             .paint_at(ui, rect.shrink(4.0));
-    } else if matches!(&item.item, Pending::File(path) if Pending::is_video_file(path)) {
-        let video_thumb = inspect_staged_file(
-            ui.ctx(),
-            item.id,
-            match &item.item {
-                Pending::File(path) => path,
-                _ => unreachable!(),
-            },
-            false,
-            locale,
-        )
-        .and_then(|meta| match meta.kind {
-            StagedKind::Video { poster, .. } => poster_texture(ui, item.id, poster.as_ref()),
-            _ => None,
-        });
-        if let Some(tex) = video_thumb {
-            egui::Image::from_texture(&tex)
-                .fit_to_exact_size(rect.size() - Vec2::splat(8.0))
-                .corner_radius(4.0)
-                .paint_at(ui, rect.shrink(4.0));
+    } else if let Pending::File(path) = &item.item {
+        let meta = inspect_staged_file(ui.ctx(), item.id, path, false, locale);
+        match meta.as_ref().map(|meta| &meta.kind) {
+            Some(StagedKind::Video { poster, .. }) => {
+                if let Some(tex) = poster_texture(ui, item.id, poster.as_ref()) {
+                    egui::Image::from_texture(&tex)
+                        .fit_to_exact_size(rect.size() - Vec2::splat(8.0))
+                        .corner_radius(4.0)
+                        .paint_at(ui, rect.shrink(4.0));
+                }
+                theme::paint_icon(ui, Icon::Play, rect, 20.0, palette.text);
+            }
+            Some(StagedKind::Unsupported { .. }) => {
+                theme::paint_icon(ui, Icon::CircleAlert, rect, 20.0, palette.warning);
+            }
+            Some(StagedKind::Document { .. } | StagedKind::Image) => {
+                theme::paint_icon(ui, Icon::FileText, rect, 24.0, palette.secondary);
+            }
+            None => theme::paint_spinner(ui, rect, 18.0, palette.secondary),
         }
-        theme::paint_icon(ui, Icon::Play, rect, 20.0, palette.text);
     } else {
         theme::paint_icon(ui, Icon::FileText, rect, 24.0, palette.secondary);
     }
@@ -521,20 +528,38 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let selected = selected(app, ui.ctx());
     let view_once = app.pending_view_once;
     let locale = app.locale;
-    let video_snapshot = app
-        .pending
-        .get(selected)
-        .and_then(|item| app.video.status(&staged_video_key(item.id)));
+    let selected_info = app.pending.get(selected).map(|item| {
+        let is_doc = matches!(item.item, Pending::Document(_));
+        let key = staged_video_key(item.id);
+        let meta = match &item.item {
+            Pending::File(path) | Pending::Document(path) => {
+                inspect_staged_file(ui.ctx(), item.id, path, is_doc, locale)
+            }
+            Pending::Picture { .. } => None,
+        };
+        (key, is_doc, meta)
+    });
+    let Some((video_key, is_doc, selected_meta)) = selected_info else {
+        return;
+    };
+    let video_snapshot = app.video.status(&video_key);
+    if video_snapshot
+        .as_ref()
+        .is_some_and(|s| s.state != crate::video::State::Paused)
+    {
+        app.video.saw(&video_key);
+    }
     let Some(item) = app.pending.get_mut(selected) else {
         return;
     };
     let target = item.id;
-    let can_edit = editable(&item.item);
+    let can_edit = editable(&item.item, selected_meta.as_ref());
     let name = file_name(&item.item);
-    let is_doc = matches!(item.item, Pending::Document(_));
     let can_toggle_doc = match &item.item {
         Pending::File(_) => true,
-        Pending::Document(path) => Pending::is_picture_file(path) || Pending::is_video_file(path),
+        Pending::Document(_) => selected_meta
+            .as_ref()
+            .is_some_and(|meta| meta.can_toggle_doc),
         Pending::Picture { .. } => false,
     };
     let mut edit = false;
@@ -620,9 +645,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         } else if matches!(item.item, Pending::Picture { .. }) {
             theme::paint_spinner(ui, rect, 24.0, palette.secondary);
-        } else if let Pending::File(path) | Pending::Document(path) = &item.item {
-            let path_clone = path.clone();
-            let meta = inspect_staged_file(ui.ctx(), target, &path_clone, is_doc, locale);
+        } else if let Pending::File(_) | Pending::Document(_) = &item.item {
+            let meta_loaded = selected_meta.is_some();
+            let meta = selected_meta;
             match meta {
                 Some(StagedMeta {
                     size,
@@ -632,6 +657,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                             playable,
                             poster,
                         },
+                    ..
                 }) => {
                     let active_status = video_snapshot
                         .as_ref()
@@ -679,7 +705,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 crate::i18n::gettext(locale, "Play video preview")
                             });
                         if click.clicked() {
-                            toggle_video = Some(path_clone.clone());
+                            toggle_video = Some(match &item.item {
+                                Pending::File(path) | Pending::Document(path) => path.clone(),
+                                Pending::Picture { .. } => unreachable!(),
+                            });
                         }
                     }
                     let info = if seconds > 0 {
@@ -722,6 +751,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 Some(StagedMeta {
                     size,
                     kind: StagedKind::Unsupported { reason },
+                    ..
                 }) => {
                     let mut body = ui.new_child(
                         egui::UiBuilder::new()
@@ -745,6 +775,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 Some(StagedMeta {
                     size,
                     kind: StagedKind::Document { mime },
+                    ..
                 }) => {
                     let mut body = ui.new_child(
                         egui::UiBuilder::new()
@@ -765,23 +796,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     ..
                 })
                 | None => {
-                    let size = std::fs::metadata(&path_clone).ok().map(|m| m.len());
                     let mut body = ui.new_child(
                         egui::UiBuilder::new()
                             .max_rect(rect)
                             .layout(Layout::top_down(Align::Center)),
                     );
                     body.add_space((rect.height() / 2.0 - 65.0).max(0.0));
-                    let (icon, _) = body.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
-                    theme::paint_icon(&body, Icon::FileText, icon, 54.0, palette.secondary);
+                    if meta_loaded {
+                        let (icon, _) = body.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
+                        theme::paint_icon(&body, Icon::FileText, icon, 54.0, palette.secondary);
+                    } else {
+                        let (spin, _) = body.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
+                        theme::paint_spinner(&body, spin, 24.0, palette.secondary);
+                    }
                     body.add(
                         egui::Label::new(egui::RichText::new(name).color(palette.text)).wrap(),
                     );
-                    if let Some(size) = size {
-                        body.label(
-                            egui::RichText::new(crate::util::bytes(size)).color(palette.secondary),
-                        );
-                    }
                 }
             }
         }

@@ -98,6 +98,18 @@ fn slot(dir: &Path) -> fastframe_instance::Slot {
 /// runs beside it on the same archive and linked device: a copy too old to
 /// know the verb is asked to show its window instead.
 pub fn acquire(dir: &Path, waker: &crate::backend::Waker, verb: &str) -> Outcome {
+    acquire_with_legacy(dir, waker, verb, !crate::paths::is_isolated_profile())
+}
+
+/// Like [`acquire`], with explicit control over probing and binding the
+/// profile-unscoped legacy TCP port (`47120`). Isolated profiles pass `false`
+/// so they never collide with or message a daily instance on port `47120`.
+pub fn acquire_with_legacy(
+    dir: &Path,
+    waker: &crate::backend::Waker,
+    verb: &str,
+    use_legacy: bool,
+) -> Outcome {
     let commands = Queue::default();
     let claim = match claim(dir, verb, &commands, waker) {
         fastframe_instance::Claim::First(claim) => claim,
@@ -107,9 +119,18 @@ pub fn acquire(dir: &Path, waker: &crate::backend::Waker, verb: &str) -> Outcome
         // a way this build does not know): it holds the slot either way, so
         // it is at most brought forward.
         _ => {
-            return fall_back(verb, || matches!(send(dir, "show"), Sent::Taken));
+            return fall_back(verb, || {
+                matches!(send_with_legacy(dir, "show", use_legacy), Sent::Taken)
+            });
         }
     };
+    if !use_legacy {
+        return Outcome::Only(Guard {
+            commands,
+            legacy: None,
+            _claim: claim,
+        });
+    }
     // A copy from before the lock only knows `show` and `ping`. Anything else
     // asked of one surfaces its window rather than running a second ZapFast
     // beside it.
@@ -193,7 +214,15 @@ pub enum Sent {
 /// Sends one request to the running copy, without becoming it when there is
 /// none: for a command-line action that only makes sense while ZapFast runs.
 pub fn send(dir: &Path, verb: &str) -> Sent {
-    sent(slot(dir).send(verb).map(drop), legacy_instance_answers_ping)
+    send_with_legacy(dir, verb, !crate::paths::is_isolated_profile())
+}
+
+/// Like [`send`], optionally skipping the profile-unscoped legacy TCP port
+/// probe for isolated test profiles.
+pub fn send_with_legacy(dir: &Path, verb: &str, use_legacy: bool) -> Sent {
+    sent(slot(dir).send(verb).map(drop), || {
+        use_legacy && legacy_instance_answers_ping()
+    })
 }
 
 /// Reads the result of a request. A copy from before the lock is asked
@@ -699,5 +728,22 @@ mod tests {
             sent(Err(ErrorKind::TimedOut.into()), || unreachable!()),
             Sent::Failed(_)
         ));
+    }
+
+    #[test]
+    fn non_legacy_mode_keeps_isolated_profile_off_legacy_port() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("isolated-runtime");
+        let waker = crate::backend::Waker::default();
+        assert!(matches!(
+            send_with_legacy(&dir, "show", false),
+            Sent::NotRunning
+        ));
+        let Outcome::Only(guard) = acquire_with_legacy(&dir, &waker, "show", false) else {
+            panic!("isolated profile must claim its own runtime slot cleanly");
+        };
+        assert!(guard.legacy.is_none());
+        assert!(matches!(send_with_legacy(&dir, "ping", false), Sent::Taken));
+        drop(guard);
     }
 }

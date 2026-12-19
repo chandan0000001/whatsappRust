@@ -2,14 +2,15 @@ name: Packaging
 
 on:
   push:
-    branches: [main, master]
+    # integration/stable is the fork's actual default branch.
+    branches: [main, master, integration/stable]
     paths: [native-packages.yaml, packaging/**, contrib/omarchy/**, .github/workflows/packaging.yml, .github/workflows/release.yml]
   pull_request:
     paths: [native-packages.yaml, packaging/**, contrib/omarchy/**, .github/workflows/packaging.yml, .github/workflows/release.yml]
   workflow_dispatch:
     inputs:
       version:
-        description: Published version (empty tests the published v0.13.1 fixture)
+        description: Published fork version (empty validates configuration only; there is no fork fixture release to download)
         type: string
         default: ''
       publish:
@@ -21,9 +22,12 @@ on:
       version:
         required: true
         type: string
+      # Publishing stays off unless a caller explicitly opts in.
+      # The fork has no verified publishing destinations or
+      # credentials yet (Phase 27), and release.yml passes false.
       publish:
         type: boolean
-        default: true
+        default: false
     secrets:
       AUR_SSH_KEY:
         required: false
@@ -57,13 +61,19 @@ jobs:
     uses: crmne/native-packages/.github/workflows/package.yml@76cc4b13f7d7cb02bfe69d520b90623bfe9c1f51 # v0.16.1
     with:
       targets: linux-amd64,linux-arm64
-      version: ${{ inputs.version || 'v0.13.1' }}
+      # No version means configuration validation only. The old
+      # default downloaded upstream's published v0.13.1 fixture, but
+      # this fork's asset names (whatsappRust-*) can never match
+      # upstream's (zapfast-*), so that download 404s in PR runs
+      # (verified in run 50354100500). Pass an explicit version only
+      # for a real fork release, after release binaries exist.
+      version: ${{ inputs.version }}
       publish: ${{ inputs.publish == true && inputs.version != '' }}
     secrets: inherit
 
   # The Windows package, installed for real with stand-in program files: an
   # Inno Setup install as 0.20.1 and earlier made, the MSI taking it over, an
-  # update, and uninstalling with ZapFast running and without. Releases ship
+  # update, and uninstalling with whatsappRust running and without. Releases ship
   # only the MSI; the Inno script stays to make the old install to take over.
   windows-installer:
     name: Windows installer
@@ -93,15 +103,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $payload = "dist\windows-input-x86_64-pc-windows-msvc"
           New-Item -ItemType Directory -Force $payload | Out-Null
-          Copy-Item "$env:SystemRoot\System32\PING.EXE" "$payload\zapfast.exe"
-          Copy-Item README.md, LICENSE, THIRD-PARTY-NOTICES.md, packaging\windows\zapfast-installer.txt $payload
+          Copy-Item "$env:SystemRoot\System32\PING.EXE" "$payload\whatsappRust.exe"
+          Copy-Item README.md, LICENSE, THIRD-PARTY-NOTICES.md, packaging\windows\whatsapprust-installer.txt $payload
           native-packages build --version 0.0.1 --target windows-amd64 `
             --defer-recipes --output "$env:RUNNER_TEMP\windows-packages"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-ChildItem "$env:RUNNER_TEMP\windows-packages\packages\windows-amd64\msi\zapfast-v0.0.1-x86_64-pc-windows-msvc.msi"
+          Get-ChildItem "$env:RUNNER_TEMP\windows-packages\packages\windows-amd64\msi\whatsappRust-v0.0.1-x86_64-pc-windows-msvc.msi"
 
   installation:
     name: Install (${{ matrix.os }}, ${{ matrix.image }})
+    # Without a version the packaging job uploads no artifact to
+    # install (see the version comment on the packaging job).
+    if: inputs.version != ''
     needs: packaging
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -129,6 +142,7 @@ jobs:
   # ALSA as a desktop would. Runners have no FUSE: it unpacks itself to run.
   appimage:
     name: AppImage (${{ matrix.os }})
+    if: inputs.version != ''
     needs: packaging
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
@@ -154,10 +168,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2t64 libpipewire-0.3-0t64
-          set -- dist/native-packages/packages/"$TARGET"/appimage/zapfast-*-"$ARCH".AppImage
+          set -- dist/native-packages/packages/"$TARGET"/appimage/whatsappRust-*-"$ARCH".AppImage
           test "$#" -eq 1
           chmod +x "$1"
-          "$1" --appimage-extract-and-run --version | grep -Ex '(zapfast|fastsapp) [0-9]+\.[0-9]+\.[0-9]+.*'
+          "$1" --appimage-extract-and-run --version | grep -Ex '(whatsappRust|zapfast|fastsapp) [0-9]+\.[0-9]+\.[0-9]+.*'
 
   user-installer:
     name: User installer

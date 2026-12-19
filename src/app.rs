@@ -478,12 +478,29 @@ impl Conversation {
                     self.messages.drain(..count);
                     self.complete = false;
                 } else {
-                    self.messages.drain(len - count..);
+                    let existing_gap = self.gap_after.take();
+                    let keep_end = len - count;
+                    let gap_kept = existing_gap.and_then(|(gap_ts, gap_id)| {
+                        let gap_pos = self
+                            .messages
+                            .iter()
+                            .position(|message| message.id == gap_id);
+                        let still_earlier = match gap_pos {
+                            Some(pos) => pos + 1 < keep_end,
+                            None => self
+                                .messages
+                                .get(keep_end.saturating_sub(1))
+                                .is_some_and(|new_last| gap_ts < new_last.timestamp),
+                        };
+                        still_earlier.then_some((gap_ts, gap_id))
+                    });
+                    self.messages.drain(keep_end..);
                     self.has_newer = true;
-                    self.gap_after = self
-                        .messages
-                        .last()
-                        .map(|last| (last.timestamp, last.id.clone()));
+                    self.gap_after = gap_kept.or_else(|| {
+                        self.messages
+                            .last()
+                            .map(|last| (last.timestamp, last.id.clone()))
+                    });
                 }
                 for id in &ids {
                     self.rows.remove(id);
@@ -672,6 +689,22 @@ pub struct UnreadRow {
     pub mention: bool,
     /// Whether it is the chat open in the window.
     pub open: bool,
+}
+
+enum ExternalOpenOutcome {
+    File {
+        path: PathBuf,
+        result: Result<(), String>,
+    },
+    Folder {
+        result: Result<(), String>,
+    },
+}
+
+struct MediaInspectOutcome {
+    id: AttachmentId,
+    path: PathBuf,
+    sniffed: Option<crate::upload_limits::SniffedMedia>,
 }
 
 pub struct App {
@@ -1044,6 +1077,10 @@ pub struct App {
     all_unread_kept: HashSet<(AccountId, ChatId)>,
     pub toasts: Vec<Toast>,
     pub actions: Vec<Action>,
+    external_opens_tx: async_channel::Sender<ExternalOpenOutcome>,
+    external_opens_rx: async_channel::Receiver<ExternalOpenOutcome>,
+    media_inspects_tx: async_channel::Sender<MediaInspectOutcome>,
+    media_inspects_rx: async_channel::Receiver<MediaInspectOutcome>,
     /// Invalidates editor history when a composer closes and reopens before
     /// another frame, including a new session reusing the same account id.
     composer_undo_epoch: u64,
@@ -1362,20 +1399,77 @@ pub struct Staged {
     pub item: Pending,
     /// Bounded pixels retained so a replacement window can upload them again.
     pub preview: Option<std::sync::Arc<egui::ColorImage>>,
+    /// Cached off-thread content sniffing (`None` while pending, `Some((path, result))` once checked).
+    pub sniffed: Option<(
+        std::path::PathBuf,
+        Option<crate::upload_limits::SniffedMedia>,
+    )>,
+}
+
+impl Staged {
+    fn sniff_state(
+        &self,
+        path: &std::path::Path,
+    ) -> Option<&Option<crate::upload_limits::SniffedMedia>> {
+        self.sniffed
+            .as_ref()
+            .and_then(|(cached_path, result)| (cached_path == path).then_some(result))
+    }
+
+    fn detected_gif(&self) -> bool {
+        let Pending::File(path) = &self.item else {
+            return false;
+        };
+        match self.sniff_state(path) {
+            Some(Some(sniffed)) => matches!(sniffed, crate::upload_limits::SniffedMedia::Gif),
+            Some(None) => crate::backend::local_gif::is_gif_path(path),
+            None => crate::upload_limits::sniff_media_file(path).map_or_else(
+                || crate::backend::local_gif::is_gif_path(path),
+                |s| matches!(s, crate::upload_limits::SniffedMedia::Gif),
+            ),
+        }
+    }
+
+    fn detected_static_picture(&self) -> bool {
+        let Pending::File(path) = &self.item else {
+            return false;
+        };
+        match self.sniff_state(path) {
+            Some(Some(sniffed)) => {
+                matches!(sniffed, crate::upload_limits::SniffedMedia::Image { .. })
+            }
+            Some(None) => {
+                Pending::is_picture_file(path) && !crate::backend::local_gif::is_gif_path(path)
+            }
+            None => false,
+        }
+    }
 }
 
 impl App {
     /// Stages an attachment and answers with the identity the backend names
     /// when it is done with it.
     pub fn stage(&mut self, item: Pending) -> AttachmentId {
-        let staged = self.prepare_staged(item);
+        self.stage_with_inspection(item, None)
+    }
+
+    fn stage_with_inspection(
+        &mut self,
+        item: Pending,
+        pre_sniffed: Option<Option<crate::upload_limits::SniffedMedia>>,
+    ) -> AttachmentId {
+        let staged = self.prepare_staged(item, pre_sniffed);
         let id = staged.id;
         self.pending.push(staged);
         id
     }
 
     /// Give a new attachment its identity and queue any expensive preview work.
-    fn prepare_staged(&mut self, item: Pending) -> Staged {
+    fn prepare_staged(
+        &mut self,
+        item: Pending,
+        pre_sniffed: Option<Option<crate::upload_limits::SniffedMedia>>,
+    ) -> Staged {
         let id = self.next_attachment_id();
         if let Pending::Picture {
             width,
@@ -1393,10 +1487,20 @@ impl App {
                 rgba: std::sync::Arc::clone(rgba),
             });
         }
+        let sniffed = match (&item, pre_sniffed) {
+            (Pending::File(path) | Pending::Document(path), Some(known)) => {
+                Some((path.clone(), known))
+            }
+            (Pending::File(path) | Pending::Document(path), None) if cfg!(test) => {
+                Some((path.clone(), crate::upload_limits::sniff_media_file(path)))
+            }
+            _ => None,
+        };
         Staged {
             id,
             item,
             preview: None,
+            sniffed,
         }
     }
 
@@ -1412,8 +1516,22 @@ impl App {
             }]
         ) || matches!(
             self.pending.as_slice(),
-            [Staged { item: Pending::File(path), .. }]
-                if Pending::is_view_once_media_file(path)
+            [staged @ Staged {
+                item: Pending::File(path),
+                ..
+            }] if match staged.sniff_state(path) {
+                Some(Some(s)) => s.supports_view_once(),
+                Some(None) => {
+                    Pending::is_view_once_photo_ext(path) || Pending::is_video_ext(path)
+                }
+                None => {
+                    cfg!(test)
+                        && crate::upload_limits::sniff_media_file(path).map_or_else(
+                            || Pending::is_view_once_photo_ext(path) || Pending::is_video_ext(path),
+                            |s| s.supports_view_once(),
+                        )
+                }
+            }
         )
     }
 
@@ -1488,11 +1606,30 @@ impl Pending {
             .is_some_and(|mime| mime == "video/mp4")
     }
 
-    /// Whether this file can be decoded and sent as a WhatsApp view-once photo.
-    pub fn is_view_once_photo_file(path: &std::path::Path) -> bool {
+    fn is_view_once_photo_ext(path: &std::path::Path) -> bool {
         mime_guess2::from_path(path)
             .first_raw()
             .is_some_and(|mime| matches!(mime, "image/jpeg" | "image/png" | "image/webp"))
+    }
+
+    fn is_video_ext(path: &std::path::Path) -> bool {
+        mime_guess2::from_path(path)
+            .first_raw()
+            .is_some_and(|mime| mime == "video/mp4")
+    }
+
+    /// Whether this file can be decoded and sent as a WhatsApp view-once photo.
+    pub fn is_view_once_photo_file(path: &std::path::Path) -> bool {
+        if let Some(sniffed) = crate::upload_limits::sniff_media_file(path) {
+            return matches!(
+                sniffed,
+                crate::upload_limits::SniffedMedia::Image {
+                    view_once_supported: true,
+                    ..
+                }
+            );
+        }
+        Self::is_view_once_photo_ext(path)
     }
 
     /// Whether this file can be sent with WhatsApp's view-once restriction
@@ -1886,6 +2023,8 @@ impl App {
         // With a password set, ZapFast starts locked.
         let app_lock = crate::app_lock::AppLock::new(settings.app_lock_hash.is_some());
         let tray_lockable = settings.app_lock_hash.is_some();
+        let (external_opens_tx, external_opens_rx) = async_channel::unbounded();
+        let (media_inspects_tx, media_inspects_rx) = async_channel::unbounded();
         let mut app = Self {
             dirs,
             settings,
@@ -2063,6 +2202,10 @@ impl App {
             all_unread_kept: HashSet::new(),
             toasts: Vec::new(),
             actions: Vec::new(),
+            external_opens_tx,
+            external_opens_rx,
+            media_inspects_tx,
+            media_inspects_rx,
             composer_undo_epoch: 0,
             prefilled: None,
             deferred_account_actions: Vec::new(),
@@ -2610,6 +2753,16 @@ impl App {
         )
     }
 
+    /// The global chat palette resolved against the current application theme
+    /// (so e.g. `Paper` resolves as light even while the app chrome is dark).
+    pub fn global_chat_palette(&self) -> Palette {
+        self.account()
+            .settings
+            .chat_appearance
+            .theme
+            .palette(&self.palette)
+    }
+
     /// What a conversation shows behind its bubbles, for the open chat
     /// when there is one (used by the wallpaper preview, which mirrors
     /// the current conversation).
@@ -2698,12 +2851,25 @@ impl App {
             ChatBackground::Theme | ChatBackground::Solid(_) | ChatBackground::Pattern(_) => None,
         };
         if self.page == Page::Wallpaper || self.page == Page::Settings {
-            return resolve_bg(&self.account().settings.chat_appearance.background);
+            return resolve_bg(
+                self.account()
+                    .settings
+                    .chat_appearance
+                    .effective_background(),
+            );
         }
         if let Some(chat) = self.current_chat() {
-            return resolve_bg(&self.chat_appearance_for(Some(&chat.id)).background);
+            return resolve_bg(
+                self.chat_appearance_for(Some(&chat.id))
+                    .effective_background(),
+            );
         }
-        resolve_bg(&self.account().settings.chat_appearance.background)
+        resolve_bg(
+            self.account()
+                .settings
+                .chat_appearance
+                .effective_background(),
+        )
     }
 
     /// Whether closing the window keeps ZapFast running, hidden.
@@ -4769,6 +4935,17 @@ impl App {
                 // around it changed. The viewer marks what it shows as it
                 // draws it, so a post that moved into its place is marked
                 // only once it is seen.
+                for status in &statuses {
+                    let has_live_file = match &status.content {
+                        Content::Image { media, .. } | Content::Video { media, .. } => {
+                            media.path.as_deref().is_some_and(std::path::Path::is_file)
+                        }
+                        _ => false,
+                    };
+                    if has_live_file || status.download_failed {
+                        self.status_videos_asked.remove(&status.id);
+                    }
+                }
                 let shown = self.shown_status_id();
                 self.statuses = statuses;
                 self.statuses_loaded = true;
@@ -5010,213 +5187,47 @@ impl App {
                 older,
                 complete,
             } => {
-                // A call filed while the Calls page is open joins its list.
-                if live
-                    && self.page == Page::Calls
-                    && messages
-                        .iter()
-                        .any(|message| matches!(message.content, Content::Call { .. }))
-                {
-                    self.backend.send(Command::LoadCallLog);
+                self.apply_history_messages(chat, messages, older, complete, live);
+            }
+            Event::HistoryPage {
+                chat,
+                generation,
+                messages,
+                older,
+                complete,
+            } => {
+                if generation != self.account().conversation_generation(&chat) {
+                    return;
                 }
-                let is_open = self.open_chat.as_deref() == Some(chat.as_str());
-                let retain_all = self.retain_all_conversations;
-                let settling = is_open && self.scroll_anchor.is_some();
-                let scroll_anchor = self.scroll_anchor.clone();
-                let account_id = self.account().id.clone();
-                let should_animate_live = live
-                    && is_open
-                    && !older
-                    && !self.syncing
-                    && !self.window_hidden
-                    && !self.app_lock.is_locked();
-                let was_at_bottom = self.at_bottom;
-                let (was_empty, messages_empty, bare, live_new_ids, live_media_ids) = {
-                    let conversation = self.conversations.entry(chat.clone()).or_default();
-                    let was_empty = conversation.messages.is_empty();
-                    let messages_empty = messages.is_empty();
-                    let mut live_new_ids = Vec::new();
-                    let mut live_media_ids = Vec::new();
-                    if should_animate_live && !was_empty {
-                        for message in &messages {
-                            if (message.from_me || was_at_bottom)
-                                && conversation.message(&message.id).is_none()
-                            {
-                                live_new_ids.push(message.id.clone());
-                                if matches!(
-                                    message.content,
-                                    Content::Sticker { .. } | Content::Video { gif: true, .. }
-                                ) {
-                                    live_media_ids.push(message.id.clone());
-                                }
-                            }
-                        }
-                    }
-                    if older && !messages.is_empty() {
-                        conversation.phone_delivered = true;
-                    }
-                    // Live-tail separation: while the reader is away
-                    // from the newest end (or the window is hidden on
-                    // an old viewport) and the resident window is
-                    // already full, new arrivals stay in the archive
-                    // only — merging them would grow the resident set
-                    // without bound and could drop the pages being
-                    // read. The worker persists before emitting, so
-                    // nothing is lost: `has_newer`/`gap_after` page
-                    // them back in contiguously on scroll-down.
-                    // Own sends and edits of resident messages always
-                    // merge.
-                    let skip_live_tail = !older
-                        && !was_empty
-                        && !retain_all
-                        && conversation.over_resident_limits()
-                        && {
-                            let anchor_idx = conversation
-                                .viewport_top
-                                .as_deref()
-                                .or(scroll_anchor.as_deref())
-                                .and_then(|id| {
-                                    conversation
-                                        .messages
-                                        .iter()
-                                        .position(|message| message.id == id)
-                                });
-                            let at_newest = anchor_idx.is_none_or(|index| {
-                                index >= conversation.messages.len().saturating_sub(PAGE)
-                            });
-                            !at_newest
-                                && messages.iter().all(|message| {
-                                    !message.from_me && conversation.message(&message.id).is_none()
-                                })
-                        };
-                    if skip_live_tail {
-                        conversation.has_newer = true;
-                        if conversation.gap_after.is_none() {
-                            conversation.gap_after = conversation
-                                .messages
-                                .last()
-                                .map(|last| (last.timestamp, last.id.clone()));
-                        }
-                    } else {
-                        // If newer pages were evicted, remember the last
-                        // contiguous resident key before this merge: a
-                        // live arrival beyond the gap must not become
-                        // the pagination cursor.
-                        let gap_key = if conversation.has_newer && conversation.gap_after.is_none()
-                        {
-                            conversation
-                                .messages
-                                .last()
-                                .map(|last| (last.timestamp, last.id.clone()))
-                        } else {
-                            None
-                        };
-                        conversation.merge(messages, older);
-                        if older {
-                            conversation.loading_older = false;
-                            conversation.complete = complete;
-                        } else if was_empty {
-                            conversation.complete = complete;
-                            // A fresh newest page: nothing newer is missing.
-                            conversation.has_newer = false;
-                            conversation.gap_after = None;
-                        }
-                        if conversation.gap_after.is_none()
-                            && let Some(key) = gap_key
-                        {
-                            conversation.gap_after = Some(key);
-                        }
-                    }
-                    if !retain_all && !settling {
-                        // Bound now, not only when drawn: a hidden or
-                        // minimized window gets no frame to trim in,
-                        // and arrivals must not accumulate unbounded.
-                        // The anchor is the last drawn viewport top
-                        // for the open chat (its scroll position is
-                        // preserved either way: trimming only drops
-                        // the end opposite the anchor's end), and the
-                        // newest end for chats off screen. A jump
-                        // still settling defers to the view's trim.
-                        let anchor = if is_open {
-                            conversation
-                                .viewport_top
-                                .clone()
-                                .or_else(|| scroll_anchor.clone())
-                        } else {
-                            None
-                        };
-                        conversation
-                            .trim_to_window(anchor.as_deref(), &std::collections::HashSet::new());
-                    }
-                    // Request phone history when sync created a chat without messages.
-                    let bare = !older && complete && conversation.messages.is_empty();
-                    (
-                        was_empty,
-                        messages_empty,
-                        bare,
-                        live_new_ids,
-                        live_media_ids,
-                    )
-                };
-                for id in live_new_ids {
-                    self.motion
-                        .borrow_mut()
-                        .queue_entrance(&account_id, &chat, &id);
+                self.apply_history_messages(chat, messages, older, complete, live);
+            }
+            Event::HistoryPageFailed {
+                chat,
+                generation,
+                older,
+                error,
+            } => {
+                if generation != self.account().conversation_generation(&chat) {
+                    return;
                 }
-                for id in live_media_ids {
-                    self.motion
-                        .borrow_mut()
-                        .queue_autoplay(&account_id, &chat, &id);
+                if older && let Some(conversation) = self.conversations.get_mut(&chat) {
+                    conversation.loading_older = false;
                 }
-                self.account_mut().touch_conversation(&chat);
-                // A message that arrives while the viewer is open joins its album.
-                if !older {
-                    self.refresh_viewer_album(&chat);
-                }
-                // A replied message the keys wait for is in the chat on
-                // screen; another account's chat of the same id is not it.
-                if live && (older || was_empty) {
-                    self.settle_pending_follow(&chat, messages_empty, complete);
-                }
-                if live && self.open_chat.as_deref() == Some(chat.as_str()) {
-                    if !older && (self.at_bottom || was_empty) {
-                        self.scroll_to_bottom = true;
-                    }
-                    if bare {
-                        self.fetch_older(&chat, false);
-                    }
-                    // After the first page, load toward a pending search anchor once.
-                    if !older && let Some(anchor) = self.scroll_anchor.clone() {
-                        let load = self.conversations.get_mut(&chat).and_then(|conversation| {
-                            if conversation.message(&anchor).is_none()
-                                && !conversation.loading_older
-                            {
-                                conversation.messages.first().map(|oldest| {
-                                    conversation.loading_older = true;
-                                    (oldest.timestamp, oldest.id.clone())
-                                })
-                            } else {
-                                None
-                            }
-                        });
-                        if let Some(before) = load {
-                            self.backend.send(Command::LoadUntil {
-                                chat,
-                                id: anchor,
-                                before,
-                            });
-                        }
-                    }
-                }
+                self.apply_backend_event(Event::Error(error), live);
             }
             Event::NewerMessages {
                 chat,
+                generation,
                 messages,
                 complete,
             } => {
+                if generation != self.account().conversation_generation(&chat) {
+                    return;
+                }
                 let is_open = self.open_chat.as_deref() == Some(chat.as_str());
                 let retain_all = self.retain_all_conversations;
                 let settling = is_open && self.scroll_anchor.is_some();
+                let protected = self.protected_message_ids(&chat);
                 {
                     let conversation = self.conversations.entry(chat.clone()).or_default();
                     conversation.loading_newer = false;
@@ -5234,11 +5245,23 @@ impl App {
                         } else {
                             None
                         };
-                        conversation
-                            .trim_to_window(anchor.as_deref(), &std::collections::HashSet::new());
+                        conversation.trim_to_window(anchor.as_deref(), &protected);
                     }
                 }
                 self.account_mut().touch_conversation(&chat);
+            }
+            Event::NewerMessagesFailed {
+                chat,
+                generation,
+                error,
+            } => {
+                if generation != self.account().conversation_generation(&chat) {
+                    return;
+                }
+                if let Some(conversation) = self.conversations.get_mut(&chat) {
+                    conversation.loading_newer = false;
+                }
+                self.apply_backend_event(Event::Error(error), live);
             }
             Event::ChatShared { request, result } => {
                 // Only the answer to the request being waited for counts:
@@ -5333,6 +5356,19 @@ impl App {
                         self.stage_documents(paths);
                     } else {
                         self.stage_picked_media(paths);
+                    }
+                }
+            }
+            Event::PickedClassified {
+                chat,
+                items,
+                documents,
+            } => {
+                if live && self.open_chat.as_deref() == Some(chat.as_str()) {
+                    if documents {
+                        self.stage_classified_documents(items);
+                    } else {
+                        self.stage_classified_media(items);
                     }
                 }
             }
@@ -5935,19 +5971,38 @@ impl App {
                     self.actions.push(Action::SetDownloadFolder(Some(path)));
                 }
             }
-            Event::WallpaperImagePicked(Ok(path)) => {
-                // Always activate the newly picked image on global background
-                // so picking from Theme/Preset/Pattern/Image applies immediately.
+            Event::WallpaperImagePicked {
+                chat,
+                result: Ok(path),
+            } => {
+                // Always activate the newly picked image for the requested
+                // scope so picking a per-chat image leaves global settings and
+                // other chats untouched.
                 let account = self.account_mut();
-                account.settings.wallpaper_image = Some(path.clone());
-                account.settings.chat_appearance.background =
-                    crate::chat_theme::ChatBackground::Image(path);
+                match chat {
+                    Some(chat_id) => {
+                        let entry = account
+                            .settings
+                            .chat_appearances
+                            .entry(chat_id)
+                            .or_default();
+                        entry.background = Some(crate::chat_theme::ChatBackground::Image(path));
+                    }
+                    None => {
+                        account.settings.wallpaper_image = Some(path.clone());
+                        account.settings.chat_appearance.background =
+                            Some(crate::chat_theme::ChatBackground::Image(path));
+                    }
+                }
                 account.mark_settings_dirty();
                 if live {
                     self.wallpaper_image.reload();
                 }
             }
-            Event::WallpaperImagePicked(Err(error)) => {
+            Event::WallpaperImagePicked {
+                chat: _,
+                result: Err(error),
+            } => {
                 let message = crate::i18n::gettext(self.locale, "Could not use this image");
                 self.toast_error(format!("{message}: {error}"));
             }
@@ -6298,7 +6353,14 @@ impl App {
                 };
                 self.toast_error(shown);
             }
-            Event::HistoryUnavailable { chat, error } => {
+            Event::HistoryUnavailable {
+                chat,
+                generation,
+                error,
+            } => {
+                if generation != self.account().conversation_generation(&chat) {
+                    return;
+                }
                 // The replied message's own request, asked before this
                 // answer came, failed: its wait ends, and the error alone is
                 // said. Another request's answer leaves the wait as an empty
@@ -6309,8 +6371,9 @@ impl App {
                         .as_ref()
                         .is_some_and(|pending| pending.chat == chat && pending.asked);
                 self.apply_backend_event(
-                    Event::Messages {
+                    Event::HistoryPage {
                         chat,
+                        generation,
                         messages: Vec::new(),
                         older: true,
                         complete: false,
@@ -6356,6 +6419,214 @@ impl App {
         // A hidden account's events never touch the window's selection.
         if !self.events_hidden {
             self.prune_selection();
+        }
+    }
+
+    fn protected_message_ids(&self, chat: &str) -> HashSet<String> {
+        let mut protected = HashSet::new();
+        if !self.events_hidden {
+            if let Some((sel_chat, ids)) = &self.selection
+                && sel_chat == chat
+            {
+                protected.extend(ids.iter().cloned());
+            }
+            if self.open_chat.as_deref() == Some(chat) {
+                if let Some(anchor) = &self.scroll_anchor {
+                    protected.insert(anchor.clone());
+                }
+                if let Some(edit) = &self.editing {
+                    protected.insert(edit.clone());
+                }
+                if let Some(reply) = &self.reply_to
+                    && reply.source_chat(chat) == chat
+                {
+                    protected.insert(reply.id.clone());
+                }
+                if let Some((target_chat, id)) = &self.reaction_target
+                    && target_chat == chat
+                {
+                    protected.insert(id.clone());
+                }
+            }
+            if let Some(jump) = &self.jump_highlight
+                && jump.chat == chat
+            {
+                protected.insert(jump.message.clone());
+            }
+        }
+        protected
+    }
+
+    fn apply_history_messages(
+        &mut self,
+        chat: ChatId,
+        messages: Vec<Message>,
+        older: bool,
+        complete: bool,
+        live: bool,
+    ) {
+        if live
+            && self.page == Page::Calls
+            && messages
+                .iter()
+                .any(|message| matches!(message.content, Content::Call { .. }))
+        {
+            self.backend.send(Command::LoadCallLog);
+        }
+        let is_open = self.open_chat.as_deref() == Some(chat.as_str());
+        let retain_all = self.retain_all_conversations;
+        let settling = is_open && self.scroll_anchor.is_some();
+        let scroll_anchor = self.scroll_anchor.clone();
+        let account_id = self.account().id.clone();
+        let protected = self.protected_message_ids(&chat);
+        let should_animate_live = live
+            && is_open
+            && !older
+            && !self.syncing
+            && !self.window_hidden
+            && !self.app_lock.is_locked();
+        let was_at_bottom = self.at_bottom;
+        let (was_empty, messages_empty, bare, live_new_ids, live_media_ids) = {
+            let conversation = self.conversations.entry(chat.clone()).or_default();
+            let was_empty = conversation.messages.is_empty();
+            let messages_empty = messages.is_empty();
+            let mut live_new_ids = Vec::new();
+            let mut live_media_ids = Vec::new();
+            if should_animate_live && !was_empty {
+                for message in &messages {
+                    if (message.from_me || was_at_bottom)
+                        && conversation.message(&message.id).is_none()
+                    {
+                        live_new_ids.push(message.id.clone());
+                        if matches!(
+                            message.content,
+                            Content::Sticker { .. } | Content::Video { gif: true, .. }
+                        ) {
+                            live_media_ids.push(message.id.clone());
+                        }
+                    }
+                }
+            }
+            if older && !messages.is_empty() {
+                conversation.phone_delivered = true;
+            }
+            let skip_live_tail =
+                !older && !was_empty && !retain_all && conversation.over_resident_limits() && {
+                    let anchor_idx = conversation
+                        .viewport_top
+                        .as_deref()
+                        .or(scroll_anchor.as_deref())
+                        .and_then(|id| {
+                            conversation
+                                .messages
+                                .iter()
+                                .position(|message| message.id == id)
+                        });
+                    let at_newest = anchor_idx.is_none_or(|index| {
+                        index >= conversation.messages.len().saturating_sub(PAGE)
+                    });
+                    !at_newest
+                        && messages.iter().all(|message| {
+                            !message.from_me && conversation.message(&message.id).is_none()
+                        })
+                };
+            if skip_live_tail {
+                conversation.has_newer = true;
+                if conversation.gap_after.is_none() {
+                    conversation.gap_after = conversation
+                        .messages
+                        .last()
+                        .map(|last| (last.timestamp, last.id.clone()));
+                }
+            } else {
+                let gap_key = if conversation.has_newer && conversation.gap_after.is_none() {
+                    conversation
+                        .messages
+                        .last()
+                        .map(|last| (last.timestamp, last.id.clone()))
+                } else {
+                    None
+                };
+                conversation.merge(messages, older);
+                if older {
+                    conversation.loading_older = false;
+                    conversation.complete = complete;
+                } else if was_empty {
+                    conversation.complete = complete;
+                    conversation.has_newer = false;
+                    conversation.gap_after = None;
+                }
+                if conversation.gap_after.is_none()
+                    && let Some(key) = gap_key
+                {
+                    conversation.gap_after = Some(key);
+                }
+            }
+            if !retain_all && !settling {
+                let anchor = if is_open {
+                    conversation
+                        .viewport_top
+                        .clone()
+                        .or_else(|| scroll_anchor.clone())
+                } else {
+                    None
+                };
+                conversation.trim_to_window(anchor.as_deref(), &protected);
+            }
+            let bare = !older && complete && conversation.messages.is_empty();
+            (
+                was_empty,
+                messages_empty,
+                bare,
+                live_new_ids,
+                live_media_ids,
+            )
+        };
+        for id in live_new_ids {
+            self.motion
+                .borrow_mut()
+                .queue_entrance(&account_id, &chat, &id);
+        }
+        for id in live_media_ids {
+            self.motion
+                .borrow_mut()
+                .queue_autoplay(&account_id, &chat, &id);
+        }
+        self.account_mut().touch_conversation(&chat);
+        if !older {
+            self.refresh_viewer_album(&chat);
+        }
+        if live && (older || was_empty) {
+            self.settle_pending_follow(&chat, messages_empty, complete);
+        }
+        if live && self.open_chat.as_deref() == Some(chat.as_str()) {
+            if !older && (self.at_bottom || was_empty) {
+                self.scroll_to_bottom = true;
+            }
+            if bare {
+                self.fetch_older(&chat, false);
+            }
+            if !older && let Some(anchor) = self.scroll_anchor.clone() {
+                let generation = self.account().conversation_generation(&chat);
+                let load = self.conversations.get_mut(&chat).and_then(|conversation| {
+                    if conversation.message(&anchor).is_none() && !conversation.loading_older {
+                        conversation.messages.first().map(|oldest| {
+                            conversation.loading_older = true;
+                            (oldest.timestamp, oldest.id.clone())
+                        })
+                    } else {
+                        None
+                    }
+                });
+                if let Some(before) = load {
+                    self.backend.send(Command::LoadUntil {
+                        chat,
+                        id: anchor,
+                        before,
+                        generation,
+                    });
+                }
+            }
         }
     }
 
@@ -6477,6 +6748,23 @@ impl App {
                 self.new_contact_dialog_request = None;
                 self.new_contact_pending = false;
                 let account = self.account().id.clone();
+                let cancelled: Vec<(String, u64)> = self
+                    .account()
+                    .provisional_sends
+                    .values()
+                    .filter(|pending| {
+                        !matches!(pending.stage, crate::model::ProvisionalStage::Failed(_))
+                    })
+                    .map(|pending| (pending.id.clone(), pending.attempt))
+                    .collect();
+                for (pending_id, attempt) in cancelled {
+                    self.backend.send(Command::CancelProvisional {
+                        pending_id,
+                        attempt,
+                    });
+                }
+                self.account_mut().provisional_sends.clear();
+                self.motion.borrow_mut().clear_account(&account);
                 self.poll_voting.clear();
                 self.interactive_sending.clear();
                 self.poll_creating = false;
@@ -6484,6 +6772,7 @@ impl App {
                 self.notifications.clear_account(&account);
                 self.chats.clear();
                 self.conversations.clear();
+                self.account_mut().reset_conversation_generations();
                 self.contacts.clear();
                 self.avatars.clear();
                 self.starred.clear();
@@ -6709,6 +6998,13 @@ impl App {
                 attempt,
             });
         }
+        let cleared_ids: HashSet<String> = self
+            .account()
+            .provisional_sends
+            .values()
+            .filter(|pending| pending.chat == id)
+            .map(|pending| pending.id.clone())
+            .collect();
         self.account_mut()
             .provisional_sends
             .retain(|_, pending| pending.chat != id);
@@ -6726,19 +7022,27 @@ impl App {
         self.search_hits
             .retain(|message| message.chat != id || message.timestamp > through);
         // Nothing earlier is left here, and the phone no longer has it either.
+        self.account_mut().bump_conversation_generation(id);
         let open = self.open_chat.as_deref() == Some(id);
         let editing = self.editing.clone();
         let reply = self.reply_to.clone();
         let reaction = self.reaction_target.clone();
         let (editing_gone, reply_gone, reaction_gone) = {
             let conversation = self.conversations.entry(id.to_owned()).or_default();
-            conversation
-                .messages
-                .retain(|message| message.timestamp > through);
+            for pid in &cleared_ids {
+                conversation.rows.remove(pid);
+            }
+            conversation.messages.retain(|message| {
+                !cleared_ids.contains(&message.id) && message.timestamp > through
+            });
             conversation.requested = true;
             conversation.complete = true;
             conversation.phone_exhausted = true;
             conversation.loading_older = false;
+            conversation.loading_newer = false;
+            conversation.has_newer = false;
+            conversation.gap_after = None;
+            conversation.keep_place = None;
             (
                 editing
                     .as_ref()
@@ -7259,7 +7563,7 @@ impl App {
             // the attachment rather than handing out a new one later.
             let staged: Vec<Staged> = pending
                 .into_iter()
-                .map(|item| self.prepare_staged(item))
+                .map(|item| self.prepare_staged(item, None))
                 .collect();
             let draft = self.attachment_drafts.entry(chat.to_owned()).or_default();
             draft.pending.extend(staged);
@@ -7491,15 +7795,18 @@ impl App {
             }
         };
         if request {
+            let generation = self.account().conversation_generation(chat);
             self.backend.send(Command::LoadChat {
                 chat: chat.to_owned(),
                 before: None,
+                generation,
             });
             self.backend.send(Command::LoadPins(chat.to_owned()));
         }
     }
 
     pub fn load_older(&mut self, chat: &str, explicit: bool) {
+        let generation = self.accounts[self.active].conversation_generation(chat);
         let account = &mut self.accounts[self.active];
         let Some(conversation) = account.conversations.get_mut(chat) else {
             return;
@@ -7520,6 +7827,7 @@ impl App {
         account.backend.send(Command::LoadChat {
             chat: chat.to_owned(),
             before: Some(before),
+            generation,
         });
     }
 
@@ -7527,6 +7835,7 @@ impl App {
     /// were evicted, debounced by `loading_newer` (cleared when the
     /// page lands or the chat errors).
     pub fn fetch_newer(&mut self, chat: &str) {
+        let generation = self.accounts[self.active].conversation_generation(chat);
         let account = &mut self.accounts[self.active];
         let Some(conversation) = account.conversations.get_mut(chat) else {
             return;
@@ -7548,6 +7857,7 @@ impl App {
         account.backend.send(Command::LoadNewer {
             chat: chat.to_owned(),
             after: Some(after),
+            generation,
         });
     }
 
@@ -7561,6 +7871,7 @@ impl App {
     /// target from there.
     pub fn reload_newest_window(&mut self, chat: &str) {
         let account = &mut self.accounts[self.active];
+        account.bump_conversation_generation(chat);
         if let Some(conversation) = account.conversations.get_mut(chat) {
             let kept: Vec<Message> = conversation
                 .messages
@@ -8202,10 +8513,42 @@ impl App {
         (pending_id, me, now.max(last_ts), account_id)
     }
 
+    fn count_provisional_local_gifs(pending: &[Staged], view_once: bool) -> usize {
+        if view_once {
+            return 0;
+        }
+        enum Run<'a> {
+            Other,
+            Files(Vec<&'a Staged>),
+        }
+        let mut runs: Vec<Run<'_>> = Vec::new();
+        for staged in pending {
+            match &staged.item {
+                Pending::Picture { .. } | Pending::Document(_) => runs.push(Run::Other),
+                Pending::File(_) => match runs.last_mut() {
+                    Some(Run::Files(group)) => group.push(staged),
+                    _ => runs.push(Run::Files(vec![staged])),
+                },
+            }
+        }
+        runs.into_iter()
+            .filter(|run| match run {
+                Run::Files(group) => group.len() == 1 && group[0].detected_gif(),
+                Run::Other => false,
+            })
+            .count()
+    }
+
     fn admit_provisional_send(&mut self, chat: &ChatId, retry: bool) -> bool {
+        self.admit_provisional_count(chat, retry, 1)
+    }
+
+    fn admit_provisional_count(&mut self, chat: &ChatId, retry: bool, additional: usize) -> bool {
         let account = self.account();
         if !retry {
-            if account.provisional_sends.len() >= crate::account::MAX_PROVISIONAL_SENDS {
+            if account.provisional_sends.len().saturating_add(additional)
+                > crate::account::MAX_PROVISIONAL_SENDS
+            {
                 self.toast_error(
                     crate::i18n::gettext(
                         self.locale,
@@ -8228,7 +8571,11 @@ impl App {
                 return false;
             }
         }
-        if account.inflight_provisional_count() >= crate::account::MAX_INFLIGHT_PROVISIONAL_SENDS {
+        if account
+            .inflight_provisional_count()
+            .saturating_add(additional)
+            > crate::account::MAX_INFLIGHT_PROVISIONAL_SENDS
+        {
             self.toast_error(
                 crate::i18n::gettext(
                     self.locale,
@@ -8847,18 +9194,32 @@ impl App {
 
     /// Adds files picked via "Photos & videos", verifying actual media content.
     fn stage_picked_media(&mut self, paths: Vec<PathBuf>) {
+        let items = paths
+            .into_iter()
+            .map(|path| {
+                let sniffed = crate::upload_limits::sniff_media_file(&path);
+                (path, sniffed)
+            })
+            .collect();
+        self.stage_classified_media(items);
+    }
+
+    fn stage_classified_media(
+        &mut self,
+        items: Vec<(PathBuf, Option<crate::upload_limits::SniffedMedia>)>,
+    ) {
         if self.open_chat.is_none() {
             self.toast_error(crate::i18n::gettext(self.locale, "Open a chat first"));
             return;
         }
-        let mut valid = Vec::with_capacity(paths.len());
+        let mut valid = Vec::with_capacity(items.len());
         let mut errors = Vec::new();
-        for path in paths {
-            match crate::upload_limits::sniff_media_file(&path) {
-                Some(sniffed) if sniffed.is_photo_or_video() => valid.push(path),
-                Some(sniffed) => {
+        for (path, sniffed) in items {
+            match sniffed {
+                Some(ref s) if s.is_photo_or_video() => valid.push((path, sniffed)),
+                Some(s) => {
                     let name = path.file_name().and_then(|n| n.to_str());
-                    let reason = match sniffed {
+                    let reason = match s {
                         crate::upload_limits::SniffedMedia::InvalidMedia(reason) => reason,
                         _ => crate::upload_limits::MediaRejectionReason::UnsupportedFormat,
                     };
@@ -8868,15 +9229,30 @@ impl App {
                         reason,
                     ));
                 }
-                None => valid.push(path),
+                None => valid.push((path, None)),
             }
         }
         if !valid.is_empty() {
-            self.stage_files(valid);
+            self.stage_all_classified(
+                valid
+                    .into_iter()
+                    .map(|(path, sniffed)| (Pending::File(path), Some(sniffed))),
+            );
         }
         if !errors.is_empty() {
             self.toast_error(errors.join("\n"));
         }
+    }
+
+    fn stage_classified_documents(
+        &mut self,
+        items: Vec<(PathBuf, Option<crate::upload_limits::SniffedMedia>)>,
+    ) {
+        self.stage_all_classified(
+            items
+                .into_iter()
+                .map(|(path, sniffed)| (Pending::Document(path), Some(sniffed))),
+        );
     }
 
     /// Releases preview textures, metadata, and any active preview player for a staged item.
@@ -8891,6 +9267,7 @@ impl App {
         let key = crate::ui::attachment_preview::staged_video_key(id);
         if self.video.message() == Some(key.as_str()) {
             self.video.stop();
+            self.video_chat = None;
         }
         if forget_image_cache && let Some(path) = path {
             crate::image_cache::forget(ctx, &crate::util::image_uri(path));
@@ -8903,13 +9280,20 @@ impl App {
     }
 
     fn stage_all(&mut self, items: impl IntoIterator<Item = Pending>) {
+        self.stage_all_classified(items.into_iter().map(|item| (item, None)));
+    }
+
+    fn stage_all_classified(
+        &mut self,
+        items: impl IntoIterator<Item = (Pending, Option<Option<crate::upload_limits::SniffedMedia>>)>,
+    ) {
         if self.open_chat.is_none() {
             self.toast_error(crate::i18n::gettext(self.locale, "Open a chat first"));
             return;
         }
         let mut rejections = Vec::new();
         let mut staged_any = false;
-        for item in items {
+        for (item, pre_sniffed) in items {
             let check = match &item {
                 Pending::Picture { .. } => Ok(None),
                 Pending::File(path) => crate::upload_limits::validate_existing_file(path, false),
@@ -8917,7 +9301,7 @@ impl App {
             };
             match check {
                 Ok(_) => {
-                    self.stage(item);
+                    self.stage_with_inspection(item, pre_sniffed);
                     staged_any = true;
                 }
                 Err(rejection) => rejections.push(rejection),
@@ -8931,6 +9315,51 @@ impl App {
                 self.locale,
                 &rejections,
             ));
+        }
+    }
+
+    fn queue_media_inspections(&self, ctx: &egui::Context) {
+        for staged in &self.pending {
+            let (Pending::File(path) | Pending::Document(path)) = &staged.item else {
+                continue;
+            };
+            if staged.sniff_state(path).is_some() {
+                continue;
+            }
+            let id = staged.id;
+            let path = path.clone();
+            let tx = self.media_inspects_tx.clone();
+            let repaint = ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("whatsapprust-stage-sniff".into())
+                .spawn(move || {
+                    let sniffed = crate::upload_limits::sniff_media_file(&path);
+                    let _ = tx.send_blocking(MediaInspectOutcome { id, path, sniffed });
+                    repaint.request_repaint();
+                });
+        }
+    }
+
+    fn drain_media_inspections(&mut self) {
+        while let Ok(outcome) = self.media_inspects_rx.try_recv() {
+            if let Some(staged) = self
+                .pending
+                .iter_mut()
+                .find(|s| s.id == outcome.id && matches!(&s.item, Pending::File(p) | Pending::Document(p) if *p == outcome.path))
+            {
+                staged.sniffed = Some((outcome.path, outcome.sniffed));
+                continue;
+            }
+            for account in &mut self.accounts {
+                for draft in account.attachment_drafts.values_mut() {
+                    if let Some(staged) = draft.pending.iter_mut().find(|s| {
+                        s.id == outcome.id
+                            && matches!(&s.item, Pending::File(p) | Pending::Document(p) if *p == outcome.path)
+                    }) {
+                        staged.sniffed = Some((outcome.path.clone(), outcome.sniffed.clone()));
+                    }
+                }
+            }
         }
     }
 
@@ -9014,15 +9443,13 @@ impl App {
             );
             return;
         }
-        // If sending a single local GIF directly (not as a document), admit into
-        // provisional capacity before clearing the staged strip or draft.
-        let solo_local_gif = !self.pending_view_once
-            && self.pending.len() == 1
-            && matches!(
-                &self.pending[0].item,
-                Pending::File(path) if crate::backend::local_gif::is_gif_path(path)
-            );
-        if solo_local_gif && !self.admit_provisional_send(&chat, false) {
+        // If sending any solo local GIF run directly (including inside a mixed
+        // strip), admit into provisional capacity before clearing the staged strip or draft.
+        let provisional_local_gifs =
+            App::count_provisional_local_gifs(&self.pending, self.pending_view_once);
+        if provisional_local_gifs > 0
+            && !self.admit_provisional_count(&chat, false, provisional_local_gifs)
+        {
             let restore_mentions = self.composer.trim().is_empty() && self.editing.is_none();
             self.restore_text(&chat, caption);
             if restore_mentions {
@@ -9056,10 +9483,12 @@ impl App {
             Files {
                 documents: bool,
                 paths: Vec<PathBuf>,
+                gif_solo: Vec<bool>,
             },
         }
         let mut sends: Vec<Send> = Vec::new();
         for staged in std::mem::take(&mut self.pending) {
+            let is_gif = staged.detected_gif();
             let (documents, path) = match staged.item {
                 Pending::Picture {
                     width,
@@ -9081,10 +9510,15 @@ impl App {
                 Some(Send::Files {
                     documents: kind,
                     paths,
-                }) if *kind == documents => paths.push(path),
+                    gif_solo,
+                }) if *kind == documents => {
+                    paths.push(path);
+                    gif_solo.push(is_gif);
+                }
                 _ => sends.push(Send::Files {
                     documents,
                     paths: vec![path],
+                    gif_solo: vec![is_gif],
                 }),
             }
         }
@@ -9108,11 +9542,15 @@ impl App {
                     mentions,
                     quoting,
                 }),
-                Send::Files { documents, paths } => {
+                Send::Files {
+                    documents,
+                    paths,
+                    gif_solo,
+                } => {
                     if !documents
                         && !view_once
                         && paths.len() == 1
-                        && crate::backend::local_gif::is_gif_path(&paths[0])
+                        && gif_solo.first().copied().unwrap_or(false)
                     {
                         let path = paths.into_iter().next().expect("1 path");
                         self.queue_provisional_local_gif(chat, path, caption, mentions, quoting);
@@ -9523,6 +9961,8 @@ impl App {
     }
 
     fn apply_actions(&mut self, ctx: &egui::Context) {
+        self.drain_external_opens();
+        self.drain_media_inspections();
         let deferred = std::mem::take(&mut self.deferred_account_actions);
         for (id, action) in deferred {
             let Some(index) = self.accounts.iter().position(|account| account.id == id) else {
@@ -9757,8 +10197,8 @@ impl App {
             | Action::SetCallMuted(_)
             | Action::SetCallSpeakerMuted(_)
             | Action::SetCallCamera(_)
-            | Action::AcceptVideoUpgrade
-            | Action::DeclineVideoUpgrade
+            | Action::AcceptVideoUpgrade { .. }
+            | Action::DeclineVideoUpgrade { .. }
             | Action::CancelVideoUpgrade
             | Action::DowngradeToVoice
             | Action::SetCallScreenShare(_)
@@ -9845,11 +10285,36 @@ impl App {
                 });
             }
             Action::RetryStatusMedia { id } => {
+                if let Some(status) = self.statuses.iter().find(|status| status.id == id)
+                    && let Content::Image { media, .. } = &status.content
+                    && let Some(path) = &media.path
+                {
+                    crate::image_cache::forget(ctx, &crate::util::image_uri(path));
+                }
                 self.status_videos_asked.insert(id.clone());
                 self.backend.send(Command::FetchStatusMedia { id });
             }
             Action::FetchStatusVideo { id } => {
-                if self.status_videos_asked.insert(id.clone()) {
+                let stale_cached_missing = self
+                    .statuses
+                    .iter()
+                    .find(|status| status.id == id && !status.download_failed)
+                    .is_some_and(|status| match &status.content {
+                        Content::Image { media, .. } | Content::Video { media, .. } => {
+                            media.path.as_deref().is_some_and(|path| !path.is_file())
+                        }
+                        _ => false,
+                    });
+                if self.status_videos_asked.insert(id.clone()) || stale_cached_missing {
+                    if let Some(status) = self.statuses.iter_mut().find(|status| status.id == id)
+                        && stale_cached_missing
+                        && let Content::Image { media, .. } | Content::Video { media, .. } =
+                            &mut status.content
+                        && let Some(old_path) = media.path.take()
+                        && matches!(status.content, Content::Image { .. })
+                    {
+                        crate::image_cache::forget(ctx, &crate::util::image_uri(&old_path));
+                    }
                     self.backend.send(Command::FetchStatusMedia { id });
                 }
             }
@@ -9983,10 +10448,12 @@ impl App {
                         answered: false,
                     });
                 } else if let Some(before) = load {
+                    let generation = self.account().conversation_generation(&chat);
                     self.backend.send(Command::LoadUntil {
                         chat,
                         id: message,
                         before,
+                        generation,
                     });
                 }
             }
@@ -10401,7 +10868,7 @@ impl App {
                     preview.show_album_item(path, item.id.clone(), item.card);
                 }
             }
-            Action::OpenFile(path) => self.open_in_another_app(path, crate::opener::open_detached),
+            Action::OpenFile(path) => self.start_open_in_another_app(path, ctx),
             Action::OpenLog(path) => self.backend.send(Command::OpenLog(path)),
             Action::ExportChat {
                 chat,
@@ -10440,7 +10907,16 @@ impl App {
             }
             Action::OpenFolder(path) => {
                 if path.is_dir() {
-                    if let Err(error) = crate::opener::open_detached(&path) {
+                    let tx = self.external_opens_tx.clone();
+                    let repaint = ctx.clone();
+                    if let Err(error) = std::thread::Builder::new()
+                        .name("whatsapprust-open-folder".to_owned())
+                        .spawn(move || {
+                            let result = crate::opener::open_detached(&path);
+                            let _ = tx.send_blocking(ExternalOpenOutcome::Folder { result });
+                            repaint.request_repaint();
+                        })
+                    {
                         self.toast_error(format!("Could not open the folder: {error}"));
                     }
                 } else {
@@ -10916,6 +11392,7 @@ impl App {
             }
             Action::SendFiles(paths) => {
                 self.stage_files(paths);
+                self.queue_media_inspections(ctx);
                 if !self.pending.is_empty() {
                     ctx.memory_mut(|memory| {
                         memory.request_focus(egui::Id::unique("composer-text"))
@@ -10941,9 +11418,14 @@ impl App {
                     .collect();
                 let view_once = self.pending_view_once;
                 self.send_pending(account, chat, caption, mentions);
-                if self.pending.is_empty() && !staged_before.is_empty() {
-                    for (id, path) in staged_before {
-                        self.forget_staged_item_preview(ctx, id, path.as_deref(), view_once);
+                for (id, path) in staged_before {
+                    if self.staged_at(id).is_none() {
+                        self.forget_staged_item_preview(
+                            ctx,
+                            id,
+                            path.as_deref(),
+                            view_once && self.pending.is_empty(),
+                        );
                     }
                 }
             }
@@ -10982,7 +11464,9 @@ impl App {
                 }
             }
             Action::ToggleStagedVideo { id, path } => {
-                if self.staged_at(id).is_some() {
+                if self.staged_at(id).is_some()
+                    && let Some(chat) = self.open_chat.clone()
+                {
                     let key = crate::ui::attachment_preview::staged_video_key(id);
                     self.player.stop();
                     self.voice_chat = None;
@@ -10990,6 +11474,8 @@ impl App {
                     self.cancel_sticker_sound();
                     self.video.set_expanded(true);
                     self.video.toggle(&key, &path);
+                    self.video_chat = Some(chat);
+                    self.video_status = None;
                 }
             }
             Action::EditPicture(target) => {
@@ -11017,6 +11503,9 @@ impl App {
                     },
                     None => None,
                 };
+                let can_edit_file = self
+                    .staged_at(target)
+                    .is_some_and(|at| self.pending[at].detected_static_picture());
                 if let Some((width, height, rgba)) = pasted {
                     self.picture_edit = Some(crate::model::PictureEdit::new(
                         target,
@@ -11037,9 +11526,7 @@ impl App {
                             crop: origin.crop,
                             turns: origin.turns,
                         });
-                    } else if Pending::is_picture_file(&path)
-                        && !crate::backend::local_gif::is_gif_path(&path)
-                    {
+                    } else if can_edit_file {
                         // Its size has to be read before the cropper can open
                         // on it, and only this answer may open it.
                         self.picture_inspecting = Some(target);
@@ -12294,7 +12781,7 @@ impl App {
                 }
             }
             Action::SetWallpaperColor(color) => {
-                if self.palette.dark {
+                if self.global_chat_palette().dark {
                     self.settings.dark_wallpaper_color = color;
                 } else {
                     self.settings.wallpaper_color = color;
@@ -12303,10 +12790,10 @@ impl App {
                 // saved custom wallpaper image file on disk.
                 let account = self.account_mut();
                 if account.settings.chat_appearance.background
-                    != crate::chat_theme::ChatBackground::Theme
+                    != Some(crate::chat_theme::ChatBackground::Theme)
                 {
                     account.settings.chat_appearance.background =
-                        crate::chat_theme::ChatBackground::Theme;
+                        Some(crate::chat_theme::ChatBackground::Theme);
                     account.mark_settings_dirty();
                 }
                 self.mark_settings_dirty();
@@ -12316,11 +12803,11 @@ impl App {
                 if show
                     && matches!(
                         self.account().settings.chat_appearance.background,
-                        crate::chat_theme::ChatBackground::Pattern(_)
+                        Some(crate::chat_theme::ChatBackground::Pattern(_))
                     )
                 {
                     self.account_mut().settings.chat_appearance.background =
-                        crate::chat_theme::ChatBackground::Theme;
+                        Some(crate::chat_theme::ChatBackground::Theme);
                     self.account_mut().mark_settings_dirty();
                 }
                 self.mark_settings_dirty();
@@ -12357,12 +12844,19 @@ impl App {
                 }
                 account.mark_settings_dirty();
             }
-            Action::PickWallpaperImage => self.backend.send(Command::PickWallpaperImage),
+            Action::PickWallpaperImage => {
+                self.backend
+                    .send(Command::PickWallpaperImage { chat: None });
+            }
+            Action::PickChatWallpaperImage(chat) => {
+                self.backend
+                    .send(Command::PickWallpaperImage { chat: Some(chat) });
+            }
             Action::UseSavedWallpaperImage => {
                 if let Some(path) = self.account().settings.wallpaper_image.clone() {
                     let account = self.account_mut();
                     account.settings.chat_appearance.background =
-                        crate::chat_theme::ChatBackground::Image(path);
+                        Some(crate::chat_theme::ChatBackground::Image(path));
                     account.mark_settings_dirty();
                 }
             }
@@ -12373,27 +12867,62 @@ impl App {
                     let account = self.account_mut();
                     if matches!(
                         account.settings.chat_appearance.background,
-                        crate::chat_theme::ChatBackground::Image(_)
+                        Some(crate::chat_theme::ChatBackground::Image(_))
                     ) {
                         account.settings.chat_appearance.background =
-                            crate::chat_theme::ChatBackground::Theme;
+                            Some(crate::chat_theme::ChatBackground::Theme);
                         changed = true;
                     }
                     for over in account.settings.chat_appearances.values_mut() {
-                        if let crate::chat_theme::ChatBackground::Image(path) = &over.background
+                        if let Some(crate::chat_theme::ChatBackground::Image(path)) =
+                            &over.background
                             && (path.as_os_str().is_empty() || removed.as_ref() == Some(path))
                         {
-                            over.background = crate::chat_theme::ChatBackground::Theme;
+                            over.background = None;
                             changed = true;
                         }
                     }
+                    account
+                        .settings
+                        .chat_appearances
+                        .retain(|_, over| !over.is_default());
                     if changed {
                         account.mark_settings_dirty();
                     }
                 }
                 self.wallpaper_image.clear();
                 crate::wallpaper::forget_image(ctx);
-                self.backend.send(Command::RemoveWallpaperImage);
+                self.backend
+                    .send(Command::RemoveWallpaperImage { chat: None });
+            }
+            Action::RemoveChatWallpaperImage(chat) => {
+                let mut changed = false;
+                let mut cleared_custom = false;
+                {
+                    let account = self.account_mut();
+                    if let Some(over) = account.settings.chat_appearances.get_mut(&chat)
+                        && matches!(
+                            over.background,
+                            Some(crate::chat_theme::ChatBackground::Image(_))
+                        )
+                    {
+                        over.background = None;
+                        changed = true;
+                        cleared_custom = true;
+                        if over.is_default() {
+                            account.settings.chat_appearances.remove(&chat);
+                        }
+                    }
+                    if changed {
+                        account.mark_settings_dirty();
+                    }
+                }
+                if cleared_custom {
+                    self.wallpaper_image.clear();
+                    crate::wallpaper::forget_image(ctx);
+                    self.backend
+                        .send(Command::RemoveWallpaperImage { chat: Some(chat) });
+                }
             }
             Action::ReloadThemes => self.load_custom_themes(),
             Action::OpenThemesFolder => {
@@ -13089,26 +13618,13 @@ impl App {
         }
     }
 
-    /// Opens a file in another app. A clip of ours that is playing pauses
-    /// once that app has the file, so the two do not play it at once. A file
-    /// that is gone, or that no app could open, leaves the clip playing.
-    ///
-    /// `open` is passed in, so a test hands a file over without starting
-    /// another program.
-    fn open_in_another_app(
-        &mut self,
-        path: PathBuf,
-        open: impl FnOnce(&std::path::Path) -> Result<(), String>,
-    ) {
+    fn prepare_open_in_another_app(&mut self, path: PathBuf) -> Option<PathBuf> {
         let allowed = crate::safety::can_open_attachment(&path);
         if allowed && matches!(path.try_exists(), Ok(false)) {
             self.attachment_missing(path);
+            None
         } else if allowed && path.is_file() {
-            if let Err(error) = open(&path) {
-                self.toast_error(format!("Could not open the attachment: {error}"));
-            } else {
-                self.video.hand_over(&path);
-            }
+            Some(path)
         } else {
             self.toast(crate::i18n::gettext(
                 self.locale,
@@ -13117,6 +13633,66 @@ impl App {
             if let Some(folder) = path.parent() {
                 self.actions.push(Action::OpenFolder(folder.to_owned()));
             }
+            None
+        }
+    }
+
+    fn start_open_in_another_app(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let Some(path) = self.prepare_open_in_another_app(path) else {
+            return;
+        };
+        let tx = self.external_opens_tx.clone();
+        let repaint = ctx.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("whatsapprust-open-file".to_owned())
+            .spawn(move || {
+                let result = crate::opener::open_detached(&path);
+                let _ = tx.send_blocking(ExternalOpenOutcome::File { path, result });
+                repaint.request_repaint();
+            })
+        {
+            self.toast_error(format!("Could not open the attachment: {error}"));
+        }
+    }
+
+    fn drain_external_opens(&mut self) {
+        while let Ok(outcome) = self.external_opens_rx.try_recv() {
+            match outcome {
+                ExternalOpenOutcome::File { path, result } => {
+                    self.finish_open_in_another_app(&path, result);
+                }
+                ExternalOpenOutcome::Folder { result } => {
+                    if let Err(error) = result {
+                        self.toast_error(format!("Could not open the folder: {error}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_open_in_another_app(&mut self, path: &std::path::Path, result: Result<(), String>) {
+        if let Err(error) = result {
+            self.toast_error(format!("Could not open the attachment: {error}"));
+        } else {
+            self.video.hand_over(path);
+        }
+    }
+
+    /// Opens a file in another app. A clip of ours that is playing pauses
+    /// once that app has the file, so the two do not play it at once. A file
+    /// that is gone, or that no app could open, leaves the clip playing.
+    ///
+    /// `open` is passed in, so a test hands a file over without starting
+    /// another program.
+    #[cfg(test)]
+    fn open_in_another_app(
+        &mut self,
+        path: PathBuf,
+        open: impl FnOnce(&std::path::Path) -> Result<(), String>,
+    ) {
+        if let Some(path) = self.prepare_open_in_another_app(path) {
+            let result = open(&path);
+            self.finish_open_in_another_app(&path, result);
         }
     }
 
@@ -14083,10 +14659,12 @@ impl App {
         let Some(before) = load else {
             return false;
         };
+        let generation = self.account().conversation_generation(chat);
         self.backend.send(Command::LoadUntil {
             chat: chat.to_owned(),
             id: id.to_owned(),
             before,
+            generation,
         });
         true
     }
@@ -14749,7 +15327,10 @@ impl App {
     /// remain deferred until the frame ends.
     fn stage_clipboard(&mut self, ctx: &egui::Context, contents: ClipboardPaste) {
         match contents {
-            ClipboardPaste::Files(paths) => self.stage_files(paths),
+            ClipboardPaste::Files(paths) => {
+                self.stage_files(paths);
+                self.queue_media_inspections(ctx);
+            }
             ClipboardPaste::Image {
                 width,
                 height,
@@ -16979,6 +17560,7 @@ mod tests {
                 texture: None,
             },
             preview: None,
+            sniffed: None,
         }];
         assert_eq!(app.draft_preview(chat).as_deref(), Some("Image"));
         app.open_chat(chat.into());
@@ -22304,6 +22886,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn external_open_outcomes_defer_video_handover_until_launcher_succeeds() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.video.silence();
+        app.open_chat = Some("fixture@s.whatsapp.net".into());
+        let clip = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/video/sample.mp4"
+        ));
+        app.apply(
+            Action::PlayVideo {
+                message: "clip".into(),
+                path: clip.clone(),
+            },
+            &ctx,
+        );
+        assert!(app.video.is_active());
+        app.external_opens_tx
+            .send_blocking(ExternalOpenOutcome::File {
+                path: clip.clone(),
+                result: Err("no launcher worked".into()),
+            })
+            .unwrap();
+        app.drain_external_opens();
+        assert!(app.video.is_active());
+        assert!(
+            app.toasts
+                .iter()
+                .any(|toast| toast.message.contains("Could not open the attachment"))
+        );
+
+        app.external_opens_tx
+            .send_blocking(ExternalOpenOutcome::File {
+                path: clip,
+                result: Ok(()),
+            })
+            .unwrap();
+        app.drain_external_opens();
+        assert!(!app.video.is_active());
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn switching_transparency_reopens_the_window_without_losing_the_chat() {
@@ -23070,7 +23694,7 @@ mod tests {
         let ctx = egui::Context::default();
         app.update = Some(crate::updates::Release {
             version: "99.0.0".into(),
-            url: "https://github.com/chandan0000001/whatsappRust/releases/latest".into(),
+            url: "https://github.com/chandanpersonal01/whatsappRust/releases/latest".into(),
             published_at: None,
         });
         app.update_support = Some(Err("Use your package manager".into()));
@@ -24810,6 +25434,7 @@ mod tests {
     /// Stress A (ignored, measurement): 100 conversations through
     /// the production sweep. Run alone:
     /// `cargo test --locked --lib stress_many_conversations -- --ignored --nocapture`
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "memory measurement, run explicitly with --ignored --nocapture"]
     fn stress_many_conversations_production_sweep() {
@@ -24862,6 +25487,7 @@ mod tests {
     /// 50,000 messages (pages of 60, older first as scrolling up
     /// does). Documents intra-conversation retention: there is no
     /// bound inside one conversation today.
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "memory measurement, run explicitly with --ignored --nocapture"]
     fn stress_one_large_conversation() {
@@ -25124,6 +25750,7 @@ mod tests {
         app.apply_backend_event(
             crate::backend::Event::NewerMessages {
                 chat: chat.clone(),
+                generation: 0,
                 messages: page,
                 complete: false,
             },
@@ -25440,6 +26067,7 @@ mod tests {
         app.apply_backend_event(
             crate::backend::Event::NewerMessages {
                 chat: chat_a.clone(),
+                generation: 0,
                 messages: refill,
                 complete: true,
             },
@@ -25480,6 +26108,7 @@ mod tests {
     /// Stress (ignored, measurement): 50,000 live arrivals into a
     /// hidden open chat. Resident count and process memory must
     /// stay bounded regardless of arrival volume.
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "memory measurement, run explicitly with --ignored --nocapture"]
     fn stress_hidden_open_chat_arrivals() {
@@ -25522,6 +26151,170 @@ mod tests {
         );
         assert!(conversation.messages.len() <= MAX_RESIDENT_MESSAGES + PAGE);
         assert!(conversation.messages.first().unwrap().id == "m00000");
+    }
+
+    #[test]
+    fn delayed_history_reply_from_evicted_chat_or_reloaded_window_is_rejected() {
+        let mut app = production_app();
+        let (backend, mut commands, _) = crate::backend::Backend::recording_with_events();
+        app.backend = backend;
+        let chat_a: crate::model::ChatId = "a@s.whatsapp.net".into();
+        app.accounts[0].open_chat = Some(chat_a.clone());
+        app.ensure_loaded(&chat_a);
+        app.accounts[0].touch_conversation(&chat_a);
+        let first_cmd = commands.try_recv().unwrap();
+        let initial_gen = match first_cmd {
+            crate::backend::Command::LoadChat { generation, .. } => generation,
+            other => panic!("expected LoadChat, got {other:?}"),
+        };
+
+        // Open 9 other chats so chat A is evicted cleanly.
+        for idx in 1..=crate::account::MAX_RETAINED_CONVERSATIONS + 1 {
+            let other: crate::model::ChatId = format!("other-{idx}@s.whatsapp.net");
+            app.accounts[0].open_chat = Some(other.clone());
+            app.accounts[0]
+                .conversations
+                .entry(other.clone())
+                .or_default()
+                .merge(numbered_messages(&other, 0..10), false);
+            app.accounts[0].touch_conversation(&other);
+            app.accounts[0].evict_conversations(Some(&other));
+        }
+        assert!(!app.accounts[0].conversations.contains_key(&chat_a));
+
+        // Delayed older reply from before eviction must not recreate chat A with `requested = false`.
+        app.apply_backend_event(
+            crate::backend::Event::HistoryPage {
+                chat: chat_a.clone(),
+                generation: initial_gen,
+                messages: numbered_messages(&chat_a, 0..60),
+                older: true,
+                complete: true,
+            },
+            true,
+        );
+        assert!(!app.accounts[0].conversations.contains_key(&chat_a));
+
+        // Reloading the newest window also bumps generation so a delayed NewerMessages cannot overwrite.
+        app.accounts[0].open_chat = Some(chat_a.clone());
+        let reload_gen = app.accounts[0].conversation_generation(&chat_a);
+        {
+            let conv = app.accounts[0]
+                .conversations
+                .entry(chat_a.clone())
+                .or_default();
+            conv.merge(numbered_messages(&chat_a, 100..200), false);
+            conv.has_newer = true;
+            conv.gap_after = Some((1_700_000_199, "m00199".into()));
+        }
+        app.reload_newest_window(&chat_a);
+        app.apply_backend_event(
+            crate::backend::Event::NewerMessages {
+                chat: chat_a.clone(),
+                generation: reload_gen,
+                messages: numbered_messages(&chat_a, 200..220),
+                complete: true,
+            },
+            true,
+        );
+        assert!(
+            app.accounts[0].conversations[&chat_a]
+                .message("m00200")
+                .is_none(),
+            "stale NewerMessages after reload_newest_window must be ignored"
+        );
+    }
+
+    #[test]
+    fn back_trim_preserves_earlier_gap_after_cursor_across_vacancy_and_live_sends() {
+        let mut conv = Conversation::default();
+        conv.merge(numbered_messages("peer@s.whatsapp.net", 0..1200), false);
+        conv.viewport_top = Some("m00000".into());
+        conv.has_newer = true;
+        conv.gap_after = Some((1_700_000_999, "m00999".into()));
+
+        // Delete one resident row before the gap, then simulate two own sends arriving past it.
+        conv.messages.retain(|m| m.id != "m00500");
+        assert_eq!(conv.messages.len(), 1199);
+        let send1 = message("peer@s.whatsapp.net", "send-1", 1_700_002_001);
+        let send2 = message("peer@s.whatsapp.net", "send-2", 1_700_002_002);
+        conv.merge(vec![send1, send2], false);
+        assert_eq!(conv.messages.len(), 1201);
+
+        // Trimming back from the tail drops beyond `gap_after` while keeping the earlier `gap_after`.
+        let dropped = conv.trim_to_window(Some("m00000"), &Default::default());
+        assert!(dropped > 0);
+        assert!(conv.has_newer);
+        assert_eq!(
+            conv.gap_after,
+            Some((1_700_000_999, "m00999".into())),
+            "gap_after must never advance past the earlier existing gap"
+        );
+    }
+
+    #[test]
+    fn newer_messages_failed_and_chat_cleared_preserve_window_invariants() {
+        let mut app = production_app();
+        let chat: crate::model::ChatId = "peer@s.whatsapp.net".into();
+        let gen0 = app.accounts[0].conversation_generation(&chat);
+        {
+            let conv = app.accounts[0]
+                .conversations
+                .entry(chat.clone())
+                .or_default();
+            conv.merge(numbered_messages(&chat, 0..100), false);
+            conv.has_newer = true;
+            conv.loading_newer = true;
+            conv.gap_after = Some((1_700_000_099, "m00099".into()));
+        }
+        app.apply_backend_event(
+            crate::backend::Event::NewerMessagesFailed {
+                chat: chat.clone(),
+                generation: gen0,
+                error: "read failure".into(),
+            },
+            true,
+        );
+        let conv = &app.accounts[0].conversations[&chat];
+        assert!(!conv.loading_newer);
+        assert!(conv.has_newer);
+        assert_eq!(conv.gap_after, Some((1_700_000_099, "m00099".into())));
+
+        // Clearing the chat resets newer paging flags and bumps conversation generation.
+        app.handle_chat_cleared(&chat, 1_700_000_500, true);
+        let conv = &app.accounts[0].conversations[&chat];
+        assert!(!conv.has_newer);
+        assert!(!conv.loading_newer);
+        assert_eq!(conv.gap_after, None);
+        assert_ne!(app.accounts[0].conversation_generation(&chat), gen0);
+    }
+
+    #[test]
+    fn event_driven_trim_protects_selection_and_jump_highlight() {
+        let mut app = production_app();
+        let chat: crate::model::ChatId = "peer@s.whatsapp.net".into();
+        app.accounts[0].open_chat = Some(chat.clone());
+        app.selection = Some((chat.clone(), vec!["m00005".into()]));
+        app.jump_highlight = Some(JumpHighlight {
+            chat: chat.clone(),
+            message: "m00010".into(),
+            since: None,
+        });
+        let protected = app.protected_message_ids(&chat);
+        assert!(protected.contains("m00005"));
+        assert!(protected.contains("m00010"));
+
+        app.apply_history_messages(
+            chat.clone(),
+            numbered_messages(&chat, 0..1500),
+            false,
+            false,
+            true,
+        );
+        let conv = &app.accounts[0].conversations[&chat];
+        // Selection/jump at the oldest end blocks draining those oldest rows even with newest viewport.
+        assert!(conv.message("m00005").is_some());
+        assert!(conv.message("m00010").is_some());
     }
 
     /// Retention probe (perf audit F2), tightened by the fix: before
@@ -26784,6 +27577,7 @@ mod tests {
             id: 1,
             item: Pending::File("a.png".into()),
             preview: None,
+            sniffed: None,
         });
         rest_on(&mut app, "hi https://ex.com/a", 0.0);
         assert!(preview_fetches(&mut commands).is_empty());
@@ -26805,6 +27599,7 @@ mod tests {
             id: 1,
             item: Pending::File("a.png".into()),
             preview: None,
+            sniffed: None,
         });
         app.watch_link_preview(1.0);
         app.watch_link_preview(1.6);
@@ -27407,7 +28202,8 @@ mod tests {
         assert!(!app.pending_view_once);
         assert!(app.pending_supports_view_once());
 
-        // Toggle View Once on, start preview playback, then send via Action::SendPending.
+        // Toggle View Once on, start preview playback, advance a video tick
+        // frame, then send via Action::SendPending.
         app.apply(Action::SetPendingViewOnce(true), &ctx);
         app.apply(
             Action::ToggleStagedVideo {
@@ -27416,6 +28212,7 @@ mod tests {
             },
             &ctx,
         );
+        app.tick_video(&ctx);
         assert_eq!(
             app.video.message(),
             Some(crate::ui::attachment_preview::staged_video_key(staged_id).as_str())
@@ -27463,6 +28260,97 @@ mod tests {
             &ctx,
         );
         assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn staged_media_mixed_strip_video_tick_and_content_routing() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::headless(AppDirs::under(root.path()), Settings::default()).0;
+        let chat = "fixture@s.whatsapp.net";
+        app.chats.push(Chat::new(chat.into(), "Fixture".into()));
+        app.open_chat(chat.into());
+        let ctx = egui::Context::default();
+
+        let mp4 = root.path().join("sample.mp4");
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/video/sample.mp4"
+            ),
+            &mp4,
+        )
+        .unwrap();
+        let valid_png = root.path().join("valid.png");
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 200, 0, 255]));
+        img.save(&valid_png).unwrap();
+        let big_mp4 = root.path().join("grew.mp4");
+        std::fs::copy(&mp4, &big_mp4).unwrap();
+        app.stage_files(vec![valid_png.clone(), big_mp4.clone()]);
+        let big_id = app.pending[1].id;
+        app.apply(
+            Action::ToggleStagedVideo {
+                id: big_id,
+                path: big_mp4.clone(),
+            },
+            &ctx,
+        );
+        app.tick_video(&ctx);
+        assert_eq!(
+            app.video.message(),
+            Some(crate::ui::attachment_preview::staged_video_key(big_id).as_str())
+        );
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&big_mp4)
+            .unwrap()
+            .set_len(crate::upload_limits::MAX_ATTACHMENT_BYTES + 1)
+            .unwrap();
+        app.apply(
+            Action::SendPending {
+                account: app.account().id.clone(),
+                chat: chat.into(),
+                caption: String::new(),
+                mentions: Vec::new(),
+            },
+            &ctx,
+        );
+        assert_eq!(app.pending.len(), 1);
+        assert!(
+            app.video.message().is_none(),
+            "removed video must stop playing"
+        );
+
+        // Content-based routing: PNG saved as `.gif` goes through SendFiles,
+        // while GIF saved as `.jpg` is refused by EditPicture.
+        app.apply(Action::ClearPending, &ctx);
+        let misnamed_png = root.path().join("photo.gif");
+        img.save_with_format(&misnamed_png, image::ImageFormat::Png)
+            .unwrap();
+        app.stage_files(vec![misnamed_png.clone()]);
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        app.apply(
+            Action::SendPending {
+                account: app.account().id.clone(),
+                chat: chat.into(),
+                caption: String::new(),
+                mentions: Vec::new(),
+            },
+            &ctx,
+        );
+        assert!(
+            std::iter::from_fn(|| commands.try_recv().ok()).any(|c| matches!(
+                c,
+                Command::SendFiles { paths, documents: false, .. } if paths.as_slice() == std::slice::from_ref(&misnamed_png)
+            ))
+        );
+
+        let misnamed_gif = root.path().join("photo.jpg");
+        std::fs::write(&misnamed_gif, b"GIF89a\x01\x00\x01\x00\x00\x00\x00;").unwrap();
+        let gif_id = app.stage(Pending::File(misnamed_gif));
+        app.apply(Action::EditPicture(gif_id), &ctx);
+        assert!(app.picture_inspecting.is_none());
+        assert!(app.picture_edit.is_none());
     }
 
     /// Checks that an unsent recording remains scoped to its destination and retains its quote.
@@ -31918,6 +32806,105 @@ mod name_tests {
         ));
     }
 
+    #[test]
+    fn deleted_cached_status_refetches_and_decode_retry_forgets_image_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let cached_path = root.path().join("status-img.jpg");
+        std::fs::write(&cached_path, b"not-a-valid-image").unwrap();
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let ctx = egui::Context::default();
+        let uri = crate::util::image_uri(&cached_path);
+        crate::image_cache::touch(&ctx, &uri);
+        crate::image_cache::sized(&ctx, &uri, 1024);
+
+        let image_status = crate::model::StatusUpdate {
+            id: "img-status".into(),
+            sender: "1@s.whatsapp.net".into(),
+            sender_name: Some("Ada".into()),
+            timestamp: crate::util::now() - 60,
+            from_me: false,
+            content: Content::Image {
+                caption: None,
+                media: crate::model::Media {
+                    mime: "image/jpeg".into(),
+                    size: 17,
+                    width: None,
+                    height: None,
+                    album: None,
+                    path: Some(cached_path.clone()),
+                    state: Default::default(),
+                },
+                motion: None,
+            },
+            background: None,
+            viewed: true,
+            download_failed: false,
+        };
+        app.apply_backend_event(Event::Statuses(vec![image_status]), true);
+
+        // Retry after decode failure clears image_cache entry and fetches again.
+        app.apply(
+            Action::RetryStatusMedia {
+                id: "img-status".into(),
+            },
+            &ctx,
+        );
+        assert!(matches!(
+            commands.try_recv().expect("retry fetch"),
+            Command::FetchStatusMedia { id } if id == "img-status"
+        ));
+        assert_eq!(crate::image_cache::forget_all(&ctx), 0);
+
+        // When cached file later disappears from disk after an earlier live Event::Statuses,
+        // FetchStatusVideo re-fetches once instead of staying stuck in status_videos_asked.
+        app.apply_backend_event(
+            Event::Statuses(vec![crate::model::StatusUpdate {
+                id: "img-status".into(),
+                sender: "1@s.whatsapp.net".into(),
+                sender_name: Some("Ada".into()),
+                timestamp: crate::util::now() - 60,
+                from_me: false,
+                content: Content::Image {
+                    caption: None,
+                    media: crate::model::Media {
+                        mime: "image/jpeg".into(),
+                        size: 17,
+                        width: None,
+                        height: None,
+                        album: None,
+                        path: Some(cached_path.clone()),
+                        state: Default::default(),
+                    },
+                    motion: None,
+                },
+                background: None,
+                viewed: true,
+                download_failed: false,
+            }]),
+            true,
+        );
+        std::fs::remove_file(&cached_path).unwrap();
+        app.apply(
+            Action::FetchStatusVideo {
+                id: "img-status".into(),
+            },
+            &ctx,
+        );
+        app.apply(
+            Action::FetchStatusVideo {
+                id: "img-status".into(),
+            },
+            &ctx,
+        );
+        assert!(matches!(
+            commands.try_recv().expect("deleted file refetches"),
+            Command::FetchStatusMedia { id } if id == "img-status"
+        ));
+        assert!(commands.try_recv().is_err(), "duplicate refetch prevented");
+    }
+
     /// A status's video plays in the Updates viewer even though no chat
     /// owns it, and stops once the viewer leaves its post.
     #[test]
@@ -34388,6 +35375,187 @@ mod optimistic_motion_tests {
     }
 
     #[test]
+    fn logout_clears_provisional_sends_and_motion_without_touching_other_accounts() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let ctx = egui::Context::default();
+        let chat: ChatId = "peer@s.whatsapp.net".into();
+        app.chats.push(Chat::new(chat.clone(), "Peer".into()));
+        app.open_chat = Some(chat.clone());
+
+        // Fill Account 1 provisional capacity completely so a leaked table would lock out relink.
+        for i in 0..crate::account::MAX_PROVISIONAL_SENDS {
+            app.apply(
+                Action::SendSticker(PathBuf::from(format!("stuck-{i}.webp"))),
+                &ctx,
+            );
+            let pending: Vec<(ChatId, String, u64)> = app
+                .account()
+                .provisional_sends
+                .values()
+                .filter(|p| !matches!(p.stage, crate::model::ProvisionalStage::Failed(_)))
+                .map(|p| (p.chat.clone(), p.id.clone(), p.attempt))
+                .collect();
+            for (c, pid, attempt) in pending {
+                app.apply_backend_event(
+                    Event::ProvisionalFailed {
+                        chat: c,
+                        pending_id: pid,
+                        attempt,
+                        error: "offline".into(),
+                        retryable: true,
+                    },
+                    true,
+                );
+            }
+        }
+        assert_eq!(
+            app.account().provisional_sends.len(),
+            crate::account::MAX_PROVISIONAL_SENDS
+        );
+        // Add Account 2 with its own active provisional item & motion state.
+        let (mut second, _sec_cmds) = {
+            let (backend2, sec_cmds) = Backend::recording();
+            let mut acc2 = crate::account::Account::detached(
+                &app.dirs,
+                AccountId::parse("2").unwrap(),
+                crate::settings::AccountSettings::default(),
+            )
+            .unwrap()
+            .0;
+            acc2.backend = backend2;
+            acc2.link = LinkStatus::Connected;
+            acc2.chats.push(Chat::new(chat.clone(), "Peer 2".into()));
+            acc2.open_chat = Some(chat.clone());
+            (acc2, sec_cmds)
+        };
+        let acc2_id = second.id.clone();
+        second.provisional_sends.insert(
+            "acc2-pending-1".into(),
+            crate::model::ProvisionalSend {
+                id: "acc2-pending-1".into(),
+                chat: chat.clone(),
+                attempt: 1,
+                payload: crate::model::ProvisionalPayload::Sticker {
+                    path: PathBuf::from("acc2.webp"),
+                },
+                quoting: None,
+                poster: None,
+                stage: crate::model::ProvisionalStage::Uploading,
+                retryable: true,
+            },
+        );
+        app.accounts.push(second);
+        app.motion
+            .borrow_mut()
+            .queue_entrance(&acc2_id, &chat, "acc2-pending-1");
+        let _ = std::iter::from_fn(|| commands.try_recv().ok()).count();
+
+        // Unlink Account 1.
+        app.apply_backend_event(Event::Link(LinkStatus::LoggedOut), true);
+        assert!(app.account().provisional_sends.is_empty());
+        assert!(app.conversations.is_empty());
+        // Account 2 keeps its provisional state and motion state intact.
+        assert_eq!(app.accounts[1].provisional_sends.len(), 1);
+        assert_eq!(app.motion.borrow().active_entrance_count(), 1);
+
+        // Relinking Account 1 lets new provisional sends admit cleanly.
+        app.apply_backend_event(Event::Link(LinkStatus::Connected), true);
+        assert!(app.queue_provisional_sticker(&ctx, chat, PathBuf::from("fresh.webp"), None));
+        assert_eq!(app.account().provisional_sends.len(), 1);
+    }
+
+    #[test]
+    fn mixed_strip_checks_provisional_gif_capacity_before_consuming_draft() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let chat: ChatId = "peer@s.whatsapp.net".into();
+        app.chats.push(Chat::new(chat.clone(), "Peer".into()));
+        app.open_chat = Some(chat.clone());
+        let ctx = egui::Context::default();
+
+        for i in 0..crate::account::MAX_INFLIGHT_PROVISIONAL_SENDS {
+            app.apply(
+                Action::SendSticker(PathBuf::from(format!("inflight-{i}.webp"))),
+                &ctx,
+            );
+        }
+        let _ = std::iter::from_fn(|| commands.try_recv().ok()).count();
+
+        app.stage(Pending::File(PathBuf::from("anim.gif")));
+        app.stage(Pending::Picture {
+            width: 2,
+            height: 2,
+            rgba: std::sync::Arc::new(vec![255; 16]),
+            texture: None,
+        });
+        app.composer = "keep this caption".into();
+        app.reply_to = Some(crate::model::ReplyTarget {
+            id: "quote-1".into(),
+            chat: None,
+        });
+        let _ = std::iter::from_fn(|| commands.try_recv().ok()).count();
+
+        let account_id = app.account().id.clone();
+        let caption = std::mem::take(&mut app.composer);
+        app.send_pending(account_id, chat, caption, Vec::new());
+        assert_eq!(app.pending.len(), 2, "mixed strip must remain staged");
+        assert_eq!(app.composer, "keep this caption");
+        assert!(app.reply_to.is_some());
+        assert!(
+            !std::iter::from_fn(|| commands.try_recv().ok()).any(|c| matches!(
+                c,
+                Command::SendLocalGif { .. }
+                    | Command::SendFiles { .. }
+                    | Command::SendImage { .. }
+            ))
+        );
+    }
+
+    #[test]
+    fn chat_cleared_removes_newer_provisional_rows_while_keeping_newer_confirmed_rows() {
+        let mut app = app();
+        let (backend, _commands) = Backend::recording();
+        app.backend = backend;
+        let chat: ChatId = "peer@s.whatsapp.net".into();
+        app.chats.push(Chat::new(chat.clone(), "Peer".into()));
+        app.open_chat = Some(chat.clone());
+        let ctx = egui::Context::default();
+
+        app.apply(Action::SendSticker(PathBuf::from("pending.webp")), &ctx);
+        let pending_id = app
+            .account()
+            .provisional_sends
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let through = app
+            .conversations
+            .get(&chat)
+            .unwrap()
+            .message(&pending_id)
+            .unwrap()
+            .timestamp
+            - 100;
+        let mut confirmed = message(&chat, "confirmed-newer", through + 50);
+        confirmed.from_me = false;
+        app.conversations
+            .get_mut(&chat)
+            .unwrap()
+            .messages
+            .push(confirmed);
+
+        app.handle_chat_cleared(&chat, through, true);
+        let conv = app.conversations.get(&chat).unwrap();
+        assert!(conv.message(&pending_id).is_none());
+        assert!(conv.message("confirmed-newer").is_some());
+        assert!(app.account().provisional_sends.is_empty());
+    }
+
+    #[test]
     fn local_gif_picker_works_without_giphy_key_and_opens_file_dialog() {
         let mut app = app();
         let (backend, mut commands) = Backend::recording();
@@ -34644,22 +35812,30 @@ mod optimistic_motion_tests {
         let mut app = app();
         let ctx = egui::Context::default();
         // Start with Dots background and doodles enabled via Action::SetWallpaperDoodles(true).
-        app.account_mut().settings.chat_appearance.background =
-            crate::chat_theme::ChatBackground::Pattern(crate::wallpaper::Pattern::Dots);
+        app.account_mut().settings.chat_appearance.background = Some(
+            crate::chat_theme::ChatBackground::Pattern(crate::wallpaper::Pattern::Dots),
+        );
         app.apply(Action::SetWallpaperDoodles(true), &ctx);
         assert!(app.wallpaper_for(None).doodles);
-        app.account_mut().settings.chat_appearance.background =
-            crate::chat_theme::ChatBackground::Pattern(crate::wallpaper::Pattern::Dots);
+        app.account_mut().settings.chat_appearance.background = Some(
+            crate::chat_theme::ChatBackground::Pattern(crate::wallpaper::Pattern::Dots),
+        );
 
         // Choosing a local image file makes Image take precedence over Dots.
-        app.apply_backend_event(Event::WallpaperImagePicked(Ok(picked.clone())), true);
+        app.apply_backend_event(
+            Event::WallpaperImagePicked {
+                chat: None,
+                result: Ok(picked.clone()),
+            },
+            true,
+        );
         assert_eq!(
             app.account().settings.wallpaper_image.as_ref(),
             Some(&picked)
         );
         assert_eq!(
             app.account().settings.chat_appearance.background,
-            crate::chat_theme::ChatBackground::Image(picked.clone())
+            Some(crate::chat_theme::ChatBackground::Image(picked.clone()))
         );
         assert_eq!(app.wanted_wallpaper_image(), Some(picked.clone()));
 
@@ -34684,7 +35860,7 @@ mod optimistic_motion_tests {
         app.apply(Action::SetWallpaperColor(chosen_color), &ctx);
         assert_eq!(
             app.account().settings.chat_appearance.background,
-            crate::chat_theme::ChatBackground::Theme
+            Some(crate::chat_theme::ChatBackground::Theme)
         );
         assert_eq!(
             app.account().settings.wallpaper_image.as_ref(),
@@ -34700,7 +35876,7 @@ mod optimistic_motion_tests {
         app.apply(Action::UseSavedWallpaperImage, &ctx);
         assert_eq!(
             app.account().settings.chat_appearance.background,
-            crate::chat_theme::ChatBackground::Image(picked.clone())
+            Some(crate::chat_theme::ChatBackground::Image(picked.clone()))
         );
         assert_eq!(app.wanted_wallpaper_image(), Some(picked.clone()));
 
@@ -34709,7 +35885,7 @@ mod optimistic_motion_tests {
         assert_eq!(app.account().settings.wallpaper_image, None);
         assert_eq!(
             app.account().settings.chat_appearance.background,
-            crate::chat_theme::ChatBackground::Theme
+            Some(crate::chat_theme::ChatBackground::Theme)
         );
         assert_eq!(app.wanted_wallpaper_image(), None);
         assert!(app.wallpaper_for(None).image.is_none());
@@ -34721,15 +35897,73 @@ mod optimistic_motion_tests {
     }
 
     #[test]
+    fn per_chat_wallpaper_image_and_paper_slot_stay_isolated() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let global_img = std::path::PathBuf::from("/tmp/global-wallpaper.png");
+        let chat_img = std::path::PathBuf::from("/tmp/chat-wallpaper.png");
+        app.apply_backend_event(
+            Event::WallpaperImagePicked {
+                chat: None,
+                result: Ok(global_img.clone()),
+            },
+            true,
+        );
+        app.apply_backend_event(
+            Event::WallpaperImagePicked {
+                chat: Some("1@s.whatsapp.net".into()),
+                result: Ok(chat_img.clone()),
+            },
+            true,
+        );
+        assert_eq!(
+            app.account().settings.wallpaper_image.as_ref(),
+            Some(&global_img)
+        );
+        assert_eq!(
+            app.account()
+                .settings
+                .chat_appearances
+                .get("1@s.whatsapp.net")
+                .and_then(|o| o.background.as_ref()),
+            Some(&crate::chat_theme::ChatBackground::Image(chat_img))
+        );
+
+        app.apply(
+            Action::RemoveChatWallpaperImage("1@s.whatsapp.net".into()),
+            &ctx,
+        );
+        assert_eq!(
+            app.account().settings.wallpaper_image.as_ref(),
+            Some(&global_img),
+            "removing one chat's wallpaper must keep global wallpaper intact"
+        );
+        assert!(
+            !app.account()
+                .settings
+                .chat_appearances
+                .contains_key("1@s.whatsapp.net")
+        );
+
+        // Paper resolves as light even while app chrome is dark, so SetWallpaperColor
+        // writes the light slot read by wallpaper_for(None).
+        app.palette = crate::theme::Palette::dark();
+        app.account_mut().settings.chat_appearance.theme = crate::chat_theme::ChatThemeId::Paper;
+        let light_choice = crate::settings::WallpaperColor::choices(false)[1];
+        app.apply(Action::SetWallpaperColor(light_choice), &ctx);
+        assert_eq!(app.settings.wallpaper_color, light_choice);
+    }
+
+    #[test]
     fn global_wallpaper_preview_uses_global_appearance_not_open_chat() {
         let mut app = app();
         let chat: ChatId = "1@s.whatsapp.net".into();
         app.open_chat = Some(chat.clone());
         app.settings.show_wallpaper = true;
         app.account_mut().settings.chat_appearance.background =
-            crate::chat_theme::ChatBackground::Theme;
+            Some(crate::chat_theme::ChatBackground::Theme);
         let per_chat_solid = crate::chat_theme::ChatAppearance {
-            background: crate::chat_theme::ChatBackground::Solid([10, 20, 30]),
+            background: Some(crate::chat_theme::ChatBackground::Solid([10, 20, 30])),
             ..Default::default()
         };
         app.account_mut()
@@ -34746,7 +35980,9 @@ mod optimistic_motion_tests {
         assert!(solid_look.doodles, "doodles apply on solid backgrounds");
 
         let per_chat_dots = crate::chat_theme::ChatAppearance {
-            background: crate::chat_theme::ChatBackground::Pattern(crate::wallpaper::Pattern::Dots),
+            background: Some(crate::chat_theme::ChatBackground::Pattern(
+                crate::wallpaper::Pattern::Dots,
+            )),
             ..Default::default()
         };
         app.account_mut()

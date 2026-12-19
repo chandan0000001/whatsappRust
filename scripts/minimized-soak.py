@@ -30,6 +30,7 @@ env.update(HOME=str(B / "home"), XDG_CONFIG_HOME=str(B / "xdg-config"),
            XDG_STATE_HOME=str(B / "xdg-state"))
 CLK = os.sysconf("SC_CLK_TCK")
 LOG = B / "soak2.log"
+OUT = B / "soak2-stdout.log"
 ERR = B / "soak2-stderr.log"
 
 
@@ -61,9 +62,11 @@ def kwin(text, tag):
     return sid
 
 
+out_f = open(OUT, "w")
 err_f = open(ERR, "w")
 app = subprocess.Popen([BINARY, "--demo", "--demo-trim-minutes", "0"],
-                       env=env, stdout=subprocess.DEVNULL, stderr=err_f)
+                       env=env, stdout=out_f, stderr=err_f)
+exit_code = 0
 with open(LOG, "a") as log:
     def note(msg):
         print(msg, flush=True)
@@ -101,10 +104,14 @@ with open(LOG, "a") as log:
                 died = rc
         kind = "clean-exit" if died == 0 else (f"signal:{-died}" if died < 0 else f"exit:{died}")
         note(f"RESULT duration_s={time.monotonic() - t0:.0f} exit={died} kind={kind}")
+        if died != 0:
+            exit_code = 1
     except Exception as e:
         note(f"HARNESS-ERROR {e!r}")
+        exit_code = 1
         try:
             app.terminate()
         except Exception:
             pass
 print("soak done")
+sys.exit(exit_code)

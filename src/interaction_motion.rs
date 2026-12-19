@@ -329,7 +329,7 @@ impl InteractionMotion {
                 let started = *self.autoplays[idx]
                     .playback_started
                     .get_or_insert(frame.now);
-                let limit = dur.as_secs_f64().clamp(0.15, INITIAL_AUTOPLAY_MAX_SECS);
+                let limit = dur.as_secs_f64().min(INITIAL_AUTOPLAY_MAX_SECS);
                 if frame.now - started >= limit {
                     self.autoplays.remove(idx);
                     false
@@ -531,6 +531,21 @@ impl InteractionMotion {
             .smooth_follow
             .as_ref()
             .is_some_and(|s| s.account == *account && s.chat == *chat)
+        {
+            self.smooth_follow = None;
+        }
+    }
+
+    /// Clears all motion state tied to `account` (for instance on logout/unlink)
+    /// without disturbing other accounts.
+    pub fn clear_account(&mut self, account: &AccountId) {
+        self.entrances.retain(|e| e.key.0 != *account);
+        self.autoplays.retain(|e| e.key.0 != *account);
+        self.media_reveals.retain(|e| e.key.0 != *account);
+        if self
+            .smooth_follow
+            .as_ref()
+            .is_some_and(|s| s.account == *account)
         {
             self.smooth_follow = None;
         }
@@ -783,5 +798,56 @@ mod tests {
         assert_eq!(motion.active_entrance_count(), 0);
         assert_eq!(motion.active_autoplay_count(), 0);
         assert!(!motion.is_smooth_following(&acc, &chat));
+    }
+
+    #[test]
+    fn short_autoplay_loop_respects_sub_150ms_duration() {
+        let mut motion = InteractionMotion::default();
+        let acc: AccountId = "1".into();
+        let chat: ChatId = "c@s.whatsapp.net".into();
+        motion.queue_autoplay(&acc, &chat, "fast-gif");
+
+        let running = motion.sample_autoplay(
+            &acc,
+            &chat,
+            "fast-gif",
+            SampleFrame {
+                now: 1.0,
+                visible: true,
+                active_animate: true,
+                reduced: false,
+            },
+            LoopState::Animated(Duration::from_millis(80)),
+        );
+        assert!(running);
+
+        let still_running = motion.sample_autoplay(
+            &acc,
+            &chat,
+            "fast-gif",
+            SampleFrame {
+                now: 1.05,
+                visible: true,
+                active_animate: true,
+                reduced: false,
+            },
+            LoopState::Animated(Duration::from_millis(80)),
+        );
+        assert!(still_running);
+
+        let finished_early = motion.sample_autoplay(
+            &acc,
+            &chat,
+            "fast-gif",
+            SampleFrame {
+                now: 1.09,
+                visible: true,
+                active_animate: true,
+                reduced: false,
+            },
+            LoopState::Animated(Duration::from_millis(80)),
+        );
+        assert!(!finished_early);
+        assert_eq!(motion.active_autoplay_count(), 0);
     }
 }

@@ -400,17 +400,26 @@ fn sections(app: &App) -> Vec<Section> {
         translated(locale, "Wallpaper"),
         Text::default(),
         move |ui, app| {
-            let label = match &app.account().settings.chat_appearance.background {
+            let wall_palette = app.global_chat_palette();
+            let label = match app
+                .account()
+                .settings
+                .chat_appearance
+                .effective_background()
+            {
                 crate::chat_theme::ChatBackground::Image(_) => {
                     crate::i18n::gettext(app.locale, "Image").into_owned()
                 }
-                crate::chat_theme::ChatBackground::Pattern(pattern) => pattern.label().to_owned(),
+                crate::chat_theme::ChatBackground::Pattern(pattern) => {
+                    crate::i18n::gettext(app.locale, pattern.label()).into_owned()
+                }
                 crate::chat_theme::ChatBackground::Solid(_) => {
                     crate::i18n::gettext(app.locale, "Solid colour").into_owned()
                 }
-                crate::chat_theme::ChatBackground::Theme => {
-                    wallpaper_label(app.locale, app.settings.wallpaper_color_for(palette.dark))
-                }
+                crate::chat_theme::ChatBackground::Theme => wallpaper_label(
+                    app.locale,
+                    app.settings.wallpaper_color_for(wall_palette.dark),
+                ),
             };
             if theme::soft_button(ui, &palette, Some(Icon::ChevronRight), &label, false).clicked() {
                 app.actions.push(Action::Open(Page::Wallpaper));
@@ -1416,7 +1425,13 @@ pub fn wallpaper_show(app: &mut App, ui: &mut egui::Ui) {
                                             }
                                         },
                                     );
-                                    let bg = app.account().settings.chat_appearance.background.clone();
+                                    let wall_palette = app.global_chat_palette();
+                                    let bg = app
+                                        .account()
+                                        .settings
+                                        .chat_appearance
+                                        .effective_background()
+                                        .clone();
                                     let image_active = matches!(
                                         bg,
                                         crate::chat_theme::ChatBackground::Image(_)
@@ -1444,7 +1459,10 @@ pub fn wallpaper_show(app: &mut App, ui: &mut egui::Ui) {
                                                 app.locale,
                                                 "Active pattern: {pattern}. Click Theme or a colour below to switch.",
                                             )
-                                            .replace("{pattern}", pattern.label()),
+                                            .replace(
+                                                "{pattern}",
+                                                &crate::i18n::gettext(app.locale, pattern.label()),
+                                            ),
                                             theme::regular(12.0),
                                             palette.secondary,
                                         );
@@ -1461,7 +1479,7 @@ pub fn wallpaper_show(app: &mut App, ui: &mut egui::Ui) {
                                             palette.secondary,
                                         );
                                     }
-                                    if !image_active && app.palette.bubbles == theme::BubbleStyle::Messages {
+                                    if !image_active && wall_palette.bubbles == theme::BubbleStyle::Messages {
                                         ui.add_space(4.0);
                                         theme::text(
                                             ui,
@@ -1493,12 +1511,12 @@ pub fn wallpaper_show(app: &mut App, ui: &mut egui::Ui) {
                                         ui.add_space((palette_width - grid_width).max(0.0) / 2.0);
                                         ui.horizontal_wrapped(|ui| {
                                             let selected = bg_is_theme.then(|| {
-                                                app.settings.wallpaper_color_for(palette.dark)
+                                                app.settings.wallpaper_color_for(wall_palette.dark)
                                             });
-                                            for color in WallpaperColor::choices(palette.dark) {
+                                            for color in WallpaperColor::choices(wall_palette.dark) {
                                                 if wallpaper_color_button(
                                                     ui,
-                                                    &palette,
+                                                    &wall_palette,
                                                     app.locale,
                                                     *color,
                                                     selected,
@@ -1560,7 +1578,10 @@ fn image_buttons(app: &mut App, ui: &mut egui::Ui, width: f32) {
     let remove = crate::i18n::gettext(app.locale, "Remove image");
     let has_image = app.account().settings.wallpaper_image.is_some();
     let image_active = matches!(
-        app.account().settings.chat_appearance.background,
+        app.account()
+            .settings
+            .chat_appearance
+            .effective_background(),
         crate::chat_theme::ChatBackground::Image(_)
     );
     let can_use_saved = has_image && !image_active;

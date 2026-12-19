@@ -29,32 +29,33 @@ fn git_path(root: &Path, rel: &str) -> Option<PathBuf> {
     })
 }
 
+fn emit_git_ref_watch(root: &Path, rel: &str) {
+    let Some(mut path) = git_path(root, rel) else {
+        return;
+    };
+    if path.exists() {
+        println!("cargo:rerun-if-changed={}", path.display());
+        return;
+    }
+    // A ref that lives only in `packed-refs` or belongs to an added remote
+    // has no loose file yet; watch its nearest existing git ancestor dir so
+    // creating or fetching it invalidates the cached revision.
+    while let Some(parent) = path.parent() {
+        if parent.exists() {
+            println!("cargo:rerun-if-changed={}", parent.display());
+            break;
+        }
+        path = parent.to_path_buf();
+    }
+}
+
 fn emit_git_rerun_hints(root: &Path) {
     // Re-run whenever HEAD moves, branches commit, refs pack, or worktrees switch.
     for rel in ["HEAD", "packed-refs", "refs/remotes/upstream/main"] {
-        if let Some(path) = git_path(root, rel)
-            && path.exists()
-        {
-            println!("cargo:rerun-if-changed={}", path.display());
-        }
+        emit_git_ref_watch(root, rel);
     }
-    if let Some(sym_ref) = git_output(root, &["symbolic-ref", "-q", "HEAD"])
-        && let Some(mut ref_path) = git_path(root, &sym_ref)
-    {
-        if ref_path.exists() {
-            println!("cargo:rerun-if-changed={}", ref_path.display());
-        } else {
-            // A newly branched ref can live solely in `packed-refs` until its
-            // first commit writes a loose file; watch its nearest existing dir
-            // inside the git refs tree so Cargo detects loose-ref creation.
-            while let Some(parent) = ref_path.parent() {
-                if parent.exists() {
-                    println!("cargo:rerun-if-changed={}", parent.display());
-                    break;
-                }
-                ref_path = parent.to_path_buf();
-            }
-        }
+    if let Some(sym_ref) = git_output(root, &["symbolic-ref", "-q", "HEAD"]) {
+        emit_git_ref_watch(root, &sym_ref);
     }
 }
 

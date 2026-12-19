@@ -29,19 +29,19 @@ No live WhatsApp account or session database was accessed during validation. Liv
 
 ### 2.2 Source locations modified
 
-- [src/upload_limits.rs](file:///home/chandan/Desktop/whatsappRust/src/upload_limits.rs) & [src/lib.rs](file:///home/chandan/Desktop/whatsappRust/src/lib.rs): Centralized limit constants, `UploadLimit`, `UploadLimitRejection`, metadata-only precheck (`validate_existing_file` / `validate_existing_path_limit`), bounded stream readers (`read_file_bounded_async`, `read_file_bounded_sync`, `read_reader_bounded` using `.take(max + 1)`), decimal/MiB formatting, and typed `UploadFailure` classifier (`classify_client_upload_error`, `classify_upload_error_str`) with raw JSON stripping & sanitized `log::warn!` diagnostics.
-- [src/util.rs](file:///home/chandan/Desktop/whatsappRust/src/util.rs): Localized error formatters (`format_upload_limit_rejection`, `format_upload_rejections`, `format_server_too_large_error`, `format_upload_failure`) emitting:
+- [src/upload_limits.rs](../../src/upload_limits.rs) & [src/lib.rs](../../src/lib.rs): Centralized limit constants, `UploadLimit`, `UploadLimitRejection`, metadata-only precheck (`validate_existing_file` / `validate_existing_path_limit`), bounded stream readers (`read_file_bounded_async`, `read_file_bounded_sync`, `read_reader_bounded` using `.take(max + 1)`), decimal/MiB formatting, and typed `UploadFailure` classifier (`classify_client_upload_error`, `classify_upload_error_str`) with raw JSON stripping & sanitized `log::warn!` diagnostics.
+- [src/util.rs](../../src/util.rs): Localized error formatters (`format_upload_limit_rejection`, `format_upload_rejections`, `format_server_too_large_error`, `format_upload_failure`) emitting:
   - **File too large**
   - `"The selected file exceeds the 180 MB upload limit."` (or `"The selected file exceeds the 16 MiB inline GIF upload limit."` where stricter limits apply), including selected file size and maximum permitted size without directory paths or raw JSON.
-- [src/app.rs](file:///home/chandan/Desktop/whatsappRust/src/app.rs):
+- [src/app.rs](../../src/app.rs):
   - `App::stage_all`: Early metadata check across Attachment Picker (`Event::Picked`), Drag-and-Drop (`take_drops_and_pastes`), Clipboard Files (`ClipboardPaste::Files`), and `Action::SendFiles`; excludes oversized files before staging or preview decoding while preserving all valid selections in multi-file batches.
   - `App::send_pending`: Revalidates staged files right before dispatch; catches files that grew after selection, keeps still-valid staged items & composer caption/mentions intact, and blocks oversized uploads.
   - `queue_provisional_local_gif` & `queue_provisional_sticker`: Early metadata validation before admitting or queueing provisional bubbles.
   - `Event::ProvisionalFailed` & `App::retry_provisional`: Tracks `retryable: bool` and ignores retry attempts when `!pending.retryable`.
-- [src/model.rs](file:///home/chandan/Desktop/whatsappRust/src/model.rs), [src/backend.rs](file:///home/chandan/Desktop/whatsappRust/src/backend.rs), [src/ui/conversation.rs](file:///home/chandan/Desktop/whatsappRust/src/ui/conversation.rs):
+- [src/model.rs](../../src/model.rs), [src/backend.rs](../../src/backend.rs), [src/ui/conversation.rs](../../src/ui/conversation.rs):
   - Added `retryable: bool` to `ProvisionalSend`, `Command::ProvisionalFailed`, and `Event::ProvisionalFailed`.
   - Updated `provisional_failure_actions` and `provisional_menu` to hide `Retry` for non-retryable failures while retaining `Remove` (and hover explanation).
-- [src/backend/worker.rs](file:///home/chandan/Desktop/whatsappRust/src/backend/worker.rs), [src/backend/worker/statuses.rs](file:///home/chandan/Desktop/whatsappRust/src/backend/worker/statuses.rs), [src/backend/worker/stickers.rs](file:///home/chandan/Desktop/whatsappRust/src/backend/worker/stickers.rs), [src/backend/worker/new_group.rs](file:///home/chandan/Desktop/whatsappRust/src/backend/worker/new_group.rs), [src/backend/picture_edit.rs](file:///home/chandan/Desktop/whatsappRust/src/backend/picture_edit.rs), [src/backend/worker/blocking.rs](file:///home/chandan/Desktop/whatsappRust/src/backend/worker/blocking.rs):
+- [src/backend/worker.rs](../../src/backend/worker.rs), [src/backend/worker/statuses.rs](../../src/backend/worker/statuses.rs), [src/backend/worker/stickers.rs](../../src/backend/worker/stickers.rs), [src/backend/worker/new_group.rs](../../src/backend/worker/new_group.rs), [src/backend/picture_edit.rs](../../src/backend/picture_edit.rs), [src/backend/worker/blocking.rs](../../src/backend/worker/blocking.rs):
   - Revalidates metadata upfront in `send_files`, `send_sticker`, `send_local_gif` (before opening upload progress strips, allocating memory, converting GIFs, or acquiring turns).
   - Enforces bounded reads (`read_file_bounded_async` / `read_file_bounded_sync` / `read_reader_bounded` on GIPHY MP4 fetches), post-JPEG-encoding limits in `send_pasted_image`, encrypted-size ceiling in `upload_media`, and typed `UploadTaskError` propagation marking `413` / `BAD_FILE_SIZE` / local limit errors non-retryable (`retryable: false`) without raw JSON leaks or orphan archive rows.
 
@@ -82,6 +82,6 @@ Executed after final code edit (`0f9a021`):
 ## 5. Exact maintainer launch command
 
 ```sh
-cd /home/chandan/Desktop/whatsappRust
+# Run from the repository root
 scripts/run-test-profile.sh
 ```

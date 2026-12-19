@@ -1003,4 +1003,36 @@ mod tests {
         );
         assert!(!worker.status_retries.contains_key("retry-img"));
     }
+
+    #[test]
+    fn reupload_timeout_and_general_error_stay_transient_while_404_is_permanent() {
+        use whatsapp_rust::{
+            MediaReuploadError, MediaReuploadPhase, wacore::media_retry::MediaRetryResult,
+        };
+        let timeout_err =
+            super::super::classify_reupload_result(Err(MediaReuploadError::Timeout {
+                phase: MediaReuploadPhase::Notification,
+            }))
+            .unwrap_err();
+        assert!(
+            !is_permanent_status_error(&timeout_err),
+            "reupload timeout must stay transient: {timeout_err}"
+        );
+
+        let general_err =
+            super::super::classify_reupload_result(Ok(MediaRetryResult::GeneralError)).unwrap_err();
+        assert!(
+            !is_permanent_status_error(&general_err),
+            "general reupload error must stay transient: {general_err}"
+        );
+
+        let client_unavail =
+            super::super::classify_reupload_result(Err(MediaReuploadError::ClientUnavailable))
+                .unwrap_err();
+        assert!(!is_permanent_status_error(&client_unavail));
+
+        let not_found =
+            super::super::classify_reupload_result(Ok(MediaRetryResult::NotFound)).unwrap_err();
+        assert!(is_permanent_status_error(&not_found));
+    }
 }

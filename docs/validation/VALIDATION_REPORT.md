@@ -48,7 +48,7 @@ clang package. No source/lockfile change for that.
 | `cargo clippy --locked --all-targets --all-features -- -D warnings` | **PASS** |
 | `cargo test --locked --all-targets` | **PASS** — 2,905 lib passed, 0 failed, 25 ignored; all integration binaries pass |
 | `cargo test --locked --all-targets --all-features` | **PASS** — same lib count, integration binaries pass (incl. demo-gated) |
-| `RUSTDOCFLAGS=-D warnings cargo doc --locked --all-features --no-deps` | **PASS** |
+| `RUSTDOCFLAGS='-D warnings' cargo doc --locked --all-features --no-deps` | **PASS** |
 | `scripts/test-upstream-sync.sh` | **PASS** (temp-repo tests) |
 | `packaging/flatpak/test-packaging.py` | **PASS** (2 tests) |
 

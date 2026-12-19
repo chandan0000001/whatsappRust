@@ -90,9 +90,57 @@ struct Cache(Arc<Mutex<Animations>>);
 /// rather than only the poster.
 type Delivery = (PathBuf, Option<Decoded>, bool);
 
+/// Decoded frames waiting for texture upload, tagged by release generation so
+/// background decodes finishing after [`release`] are dropped.
+#[derive(Default)]
+struct InboxInner {
+    generation: u64,
+    deliveries: Vec<Delivery>,
+}
+
 /// Decoded frames waiting for texture upload.
 #[derive(Clone, Default)]
-struct Inbox(Arc<Mutex<Vec<Delivery>>>);
+struct Inbox(Arc<Mutex<InboxInner>>);
+
+impl Inbox {
+    fn generation(&self) -> u64 {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).generation
+    }
+
+    fn push_for_generation(&self, generation: u64, delivery: Delivery) -> bool {
+        let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.generation != generation {
+            return false;
+        }
+        inner.deliveries.push(delivery);
+        true
+    }
+
+    #[cfg(test)]
+    fn push(&self, delivery: Delivery) {
+        let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        inner.deliveries.push(delivery);
+    }
+
+    fn drain(&self) -> Vec<Delivery> {
+        std::mem::take(&mut self.0.lock().unwrap_or_else(|p| p.into_inner()).deliveries)
+    }
+
+    fn clear_and_bump(&self) {
+        let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.deliveries.clear();
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .deliveries
+            .is_empty()
+    }
+}
 
 fn cache(ctx: &egui::Context) -> Cache {
     cache_for(ctx, egui::Id::unique("default"))
@@ -225,8 +273,7 @@ fn frame_inner(
     let cache = cache_for(ctx, scope);
     let inbox = inbox_for(ctx, scope);
     // Upload decoded frames on the UI thread.
-    let arrived: Vec<Delivery> =
-        std::mem::take(&mut *inbox.0.lock().unwrap_or_else(|p| p.into_inner()));
+    let arrived: Vec<Delivery> = inbox.drain();
     let mut animations = cache.0.lock().unwrap_or_else(|p| p.into_inner());
     let uploaded = !arrived.is_empty();
     for (arrived_path, decoded, complete) in arrived {
@@ -427,7 +474,7 @@ pub fn release(ctx: &egui::Context, scope: egui::Id) {
     let mut animations = cache.0.lock().unwrap_or_else(|p| p.into_inner());
     animations.entries.clear();
     animations.idle.clear();
-    inbox.0.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    inbox.clear_and_bump();
 }
 
 /// How many files a scope holds, with one placed there first when `seed`.
@@ -460,6 +507,7 @@ fn start_decode(ctx: &egui::Context, inbox: &Inbox, path: &Path, all: bool) -> S
     let file = path.to_path_buf();
     let ctx = ctx.clone();
     let inbox = inbox.clone();
+    let generation = inbox.generation();
     let limit = if all { MAX_FRAMES } else { 1 };
     let spawned = std::thread::Builder::new()
         .name("animation-decode".into())
@@ -469,12 +517,9 @@ fn start_decode(ctx: &egui::Context, inbox: &Inbox, path: &Path, all: bool) -> S
             let decoded =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(&file, limit)))
                     .unwrap_or(None);
-            inbox
-                .0
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push((file, decoded, all));
-            ctx.request_repaint();
+            if inbox.push_for_generation(generation, (file, decoded, all)) {
+                ctx.request_repaint();
+            }
         });
     if spawned.is_err() {
         return Start::Failed;
@@ -1761,7 +1806,7 @@ mod tests {
             // No sweep is due during this frame.
             animations.last_sweep = Some(Instant::now());
         }
-        inbox(&ctx).0.lock().expect("inbox").push((
+        inbox(&ctx).push((
             new.clone(),
             Some(Decoded {
                 frames: (0..count)
@@ -1842,7 +1887,7 @@ mod tests {
             // No sweep is due during this frame.
             animations.last_sweep = Some(Instant::now());
         }
-        inbox(&ctx).0.lock().expect("inbox").push((
+        inbox(&ctx).push((
             new.clone(),
             Some(Decoded {
                 frames: (0..count)
@@ -1913,7 +1958,7 @@ mod tests {
         let path = PathBuf::from("released.gif");
         for id in [scope, default] {
             let delivery = (path.clone(), Some(decoded()), true);
-            inbox_for(&ctx, id).0.lock().unwrap().push(delivery);
+            inbox_for(&ctx, id).push(delivery);
         }
         let mut output = ctx.run_ui(
             egui::RawInput {
@@ -1938,10 +1983,14 @@ mod tests {
         assert_eq!((resident(scope), resident(default)), (1, 1));
 
         let late = (path.clone(), Some(decoded()), true);
-        inbox_for(&ctx, scope).0.lock().unwrap().push(late);
+        let scope_inbox = inbox_for(&ctx, scope);
+        let stale_gen = scope_inbox.generation();
+        scope_inbox.push(late);
         release(&ctx, scope);
         assert_eq!((resident(scope), resident(default)), (0, 1));
-        assert!(inbox_for(&ctx, scope).0.lock().unwrap().is_empty());
+        assert!(scope_inbox.is_empty());
+        assert!(!scope_inbox.push_for_generation(stale_gen, (path.clone(), Some(decoded()), true)));
+        assert!(scope_inbox.is_empty());
     }
 
     #[test]
@@ -1949,7 +1998,7 @@ mod tests {
         let ctx = egui::Context::default();
         let scope = egui::Id::unique("release-all-scope");
         let path = std::path::PathBuf::from("clip.webp");
-        inbox_for(&ctx, scope).0.lock().unwrap().push((
+        inbox_for(&ctx, scope).push((
             path.clone(),
             Some(Decoded {
                 frames: vec![(
@@ -2197,7 +2246,7 @@ mod tests {
         let still = |color| ColorImage::new([1, 1], vec![color]);
         let deliver = |frames, complete| {
             let delivery = (path.clone(), Some(Decoded { frames }), complete);
-            inbox(&ctx).0.lock().unwrap().push(delivery);
+            inbox(&ctx).push(delivery);
         };
         let draw = |animate| {
             let mut shown = None;

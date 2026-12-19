@@ -184,12 +184,12 @@ fn control(command: &Control, sent: single_instance::Sent) -> (i32, Option<Strin
 /// hiding real clipboard failures (`arboard=error`) or any other warning.
 fn default_log_filter(verbose: bool) -> &'static str {
     if verbose {
-        "info,zapfast=debug,whatsapp_rust=debug,wacore=debug"
+        "info,whatsapprust=debug,whatsapp_rust=debug,wacore=debug"
     } else {
         // env_logger treats '/' as a message-regex separator, so it cannot
         // select the literal target Client/AppState here. Enable Client INFO;
         // the protocol redactor reduces every such line to a fixed category.
-        "warn,zapfast=info,fastframe_fonts=info,Client=info,arboard=error"
+        "warn,whatsapprust=info,fastframe_fonts=info,Client=info,arboard=error"
     }
 }
 
@@ -221,12 +221,13 @@ fn run() -> eframe::Result<()> {
     let launch = fastframe_update::intercept(&whatsapprust::updates::CONFIG);
     let cli = Cli::parse_from(&launch.arguments);
     let discovered = paths::AppDirs::discover();
+    let use_legacy_port = !paths::is_isolated_profile();
     // A control command only talks to the running copy: whatever the answer,
     // it never starts whatsappRust and never stops a process itself.
     if let Some(command) = &cli.command {
         let (code, message) = control(
             command,
-            single_instance::send(&discovered.runtime, command.verb()),
+            single_instance::send_with_legacy(&discovered.runtime, command.verb(), use_legacy_port),
         );
         if let Some(message) = message {
             eprintln!("{message}");
@@ -269,7 +270,12 @@ fn run() -> eframe::Result<()> {
             (None, None) if cli.start_hidden => "ping".to_owned(),
             (None, None) => "show".to_owned(),
         };
-        match single_instance::acquire(&discovered.runtime, &waker, &verb) {
+        match single_instance::acquire_with_legacy(
+            &discovered.runtime,
+            &waker,
+            &verb,
+            use_legacy_port,
+        ) {
             single_instance::Outcome::Only(guard) => Some(guard),
             single_instance::Outcome::Surfaced
                 if cli.start_hidden && target.is_none() && invite.is_none() =>
@@ -1363,6 +1369,25 @@ mod log_filter_tests {
             default_log_filter(true),
             log::Level::Warn,
             "arboard::platform::linux"
+        ));
+    }
+
+    #[test]
+    fn default_log_filter_enables_whatsapprust_targets() {
+        assert!(matches(
+            default_log_filter(false),
+            log::Level::Info,
+            "whatsapprust::backend::worker"
+        ));
+        assert!(!matches(
+            default_log_filter(false),
+            log::Level::Debug,
+            "whatsapprust::backend::worker"
+        ));
+        assert!(matches(
+            default_log_filter(true),
+            log::Level::Debug,
+            "whatsapprust::backend::worker"
         ));
     }
 }

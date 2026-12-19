@@ -52,8 +52,9 @@ fn set_scope(ui: &Ui, chat: &str, value: bool) {
         .data_mut(|data| data.insert_temp(scope_id(chat), value));
 }
 
-/// The appearance being edited: the open chat's override seeded from the
-/// merged appearance, or the account default.
+/// The appearance being edited: the stored per-chat override (with unset
+/// fields staying unset so changes do not pin inherited values), or the
+/// account default.
 fn editing(app: &App, chat_scope: Option<&str>) -> ChatAppearance {
     let settings = &app.account().settings;
     match chat_scope {
@@ -61,8 +62,29 @@ fn editing(app: &App, chat_scope: Option<&str>) -> ChatAppearance {
             .chat_appearances
             .get(id)
             .cloned()
-            .unwrap_or_else(|| app.chat_appearance_for(Some(id))),
+            .unwrap_or_default(),
         None => settings.chat_appearance.clone(),
+    }
+}
+
+fn density_label(
+    locale: crate::i18n::Locale,
+    density: ChatDensity,
+) -> std::borrow::Cow<'static, str> {
+    match density {
+        ChatDensity::Compact => crate::i18n::gettext(locale, "Compact"),
+        ChatDensity::Comfortable => crate::i18n::gettext(locale, "Comfortable"),
+        ChatDensity::Spacious => crate::i18n::gettext(locale, "Spacious"),
+    }
+}
+
+fn pattern_label(
+    locale: crate::i18n::Locale,
+    pattern: crate::wallpaper::Pattern,
+) -> std::borrow::Cow<'static, str> {
+    match pattern {
+        crate::wallpaper::Pattern::Dots => crate::i18n::gettext(locale, "Dots"),
+        crate::wallpaper::Pattern::Diagonal => crate::i18n::gettext(locale, "Diagonal"),
     }
 }
 
@@ -100,7 +122,15 @@ fn color_row(
                 slot(edit, Some(rgba(color)));
                 changed = true;
             }
-            if current.is_some() && theme::soft_button(ui, &palette, None, "Reset", false).clicked()
+            if current.is_some()
+                && theme::soft_button(
+                    ui,
+                    &palette,
+                    None,
+                    &crate::i18n::gettext(app.locale, "Reset"),
+                    false,
+                )
+                .clicked()
             {
                 slot(edit, None);
                 changed = true;
@@ -190,7 +220,7 @@ pub fn controls_with_scope(app: &mut App, ui: &mut Ui, scope: AppearanceScope<'_
         &app.account().settings.chat_appearance,
         chat_scope.and_then(|id| app.account().settings.chat_appearances.get(id)),
     );
-    let effective = edit.clone().sanitized();
+    let effective = app.chat_appearance_for(chat_scope).sanitized();
     let mut changed = false;
 
     // Scope selector is only offered inside a specific conversation context.
@@ -270,7 +300,7 @@ pub fn controls_with_scope(app: &mut App, ui: &mut Ui, scope: AppearanceScope<'_
         ui,
         &crate::i18n::gettext(locale, "Accent"),
         resolved.palette.accent,
-        effective.accent,
+        edit.accent,
         |appearance, value| appearance.accent = value,
         &mut edit,
         chat_scope,
@@ -280,7 +310,7 @@ pub fn controls_with_scope(app: &mut App, ui: &mut Ui, scope: AppearanceScope<'_
         ui,
         &crate::i18n::gettext(locale, "Incoming bubbles"),
         resolved.palette.bubble_in,
-        effective.bubble_in,
+        edit.bubble_in,
         |appearance, value| appearance.bubble_in = value,
         &mut edit,
         chat_scope,
@@ -290,7 +320,7 @@ pub fn controls_with_scope(app: &mut App, ui: &mut Ui, scope: AppearanceScope<'_
         ui,
         &crate::i18n::gettext(locale, "Outgoing bubbles"),
         resolved.palette.bubble_out,
-        effective.bubble_out,
+        edit.bubble_out,
         |appearance, value| appearance.bubble_out = value,
         &mut edit,
         chat_scope,
@@ -303,7 +333,9 @@ pub fn controls_with_scope(app: &mut App, ui: &mut Ui, scope: AppearanceScope<'_
         &crate::i18n::gettext(locale, "Bubble corners"),
         "",
         |ui| {
-            let mut radius = edit.radius.unwrap_or(crate::chat_theme::DEFAULT_RADIUS);
+            let mut radius = effective
+                .radius
+                .unwrap_or(crate::chat_theme::DEFAULT_RADIUS);
             if ui
                 .add(
                     egui::Slider::new(
@@ -345,6 +377,7 @@ pub fn controls_with_scope(app: &mut App, ui: &mut Ui, scope: AppearanceScope<'_
     );
 
     // Density.
+    let effective_density = effective.effective_density();
     widgets::setting_row(
         ui,
         &palette,
@@ -357,20 +390,35 @@ pub fn controls_with_scope(app: &mut App, ui: &mut Ui, scope: AppearanceScope<'_
                         ui,
                         &palette,
                         None,
-                        density.label(),
-                        effective.density == density,
+                        &density_label(locale, density),
+                        effective_density == density,
                     )
                     .clicked()
                     {
-                        edit.density = density;
+                        edit.density = Some(density);
                         changed = true;
                     }
+                }
+                if chat_scope.is_some()
+                    && edit.density.is_some()
+                    && theme::soft_button(
+                        ui,
+                        &palette,
+                        None,
+                        &crate::i18n::gettext(locale, "Reset"),
+                        false,
+                    )
+                    .clicked()
+                {
+                    edit.density = None;
+                    changed = true;
                 }
             });
         },
     );
 
     // Background behind the bubbles.
+    let effective_bg = effective.effective_background().clone();
     widgets::setting_row(
         ui,
         &palette,
@@ -380,59 +428,98 @@ pub fn controls_with_scope(app: &mut App, ui: &mut Ui, scope: AppearanceScope<'_
             "An image uses the wallpaper picked on the Wallpaper page.",
         ),
         |ui| {
-            let label = match &effective.background {
-                ChatBackground::Theme => "Theme colour".to_owned(),
-                ChatBackground::Solid(_) => "Solid colour".to_owned(),
-                ChatBackground::Pattern(pattern) => pattern.label().to_owned(),
-                ChatBackground::Image(_) => "Image".to_owned(),
+            let theme_text = crate::i18n::gettext(locale, "Theme colour");
+            let solid_text = crate::i18n::gettext(locale, "Solid colour");
+            let image_text = crate::i18n::gettext(locale, "Image");
+            let label = match &effective_bg {
+                ChatBackground::Theme => theme_text.clone().into_owned(),
+                ChatBackground::Solid(_) => solid_text.clone().into_owned(),
+                ChatBackground::Pattern(pattern) => pattern_label(locale, *pattern).into_owned(),
+                ChatBackground::Image(_) => image_text.clone().into_owned(),
             };
-            egui::ComboBox::from_id_salt("chat-background")
-                .selected_text(label)
-                .width(200.0)
-                .show_ui(ui, |ui| {
-                    if ui.selectable_label(matches!(effective.background, ChatBackground::Theme), "Theme colour").clicked() {
-                        edit.background = ChatBackground::Theme;
-                        changed = true;
-                    }
-                    let solid = matches!(effective.background, ChatBackground::Solid(_));
-                    if ui.selectable_label(solid, "Solid colour").clicked() {
-                        edit.background = ChatBackground::Solid(rgba(resolved.palette.chat));
-                        changed = true;
-                    }
-                    for pattern in [crate::wallpaper::Pattern::Dots, crate::wallpaper::Pattern::Diagonal] {
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("chat-background")
+                    .selected_text(label)
+                    .width(200.0)
+                    .show_ui(ui, |ui| {
                         if ui
                             .selectable_label(
-                                matches!(effective.background, ChatBackground::Pattern(p) if p == pattern),
-                                pattern.label(),
+                                matches!(effective_bg, ChatBackground::Theme),
+                                theme_text.as_ref(),
                             )
                             .clicked()
                         {
-                            edit.background = ChatBackground::Pattern(pattern);
+                            edit.background = Some(ChatBackground::Theme);
                             changed = true;
                         }
-                    }
-                    if ui
-                        .selectable_label(matches!(effective.background, ChatBackground::Image(_)), "Image")
-                        .clicked()
-                    {
-                        edit.background = ChatBackground::Image(
-                            app.account()
-                                .settings
-                                .wallpaper_image
-                                .clone()
-                                .unwrap_or_default(),
-                        );
-                        changed = true;
-                    }
-                });
-            if let ChatBackground::Solid(c) = &effective.background {
+                        let solid = matches!(effective_bg, ChatBackground::Solid(_));
+                        if ui.selectable_label(solid, solid_text.as_ref()).clicked() {
+                            edit.background = Some(ChatBackground::Solid(rgba(resolved.palette.chat)));
+                            changed = true;
+                        }
+                        for pattern in [crate::wallpaper::Pattern::Dots, crate::wallpaper::Pattern::Diagonal] {
+                            if ui
+                                .selectable_label(
+                                    matches!(effective_bg, ChatBackground::Pattern(p) if p == pattern),
+                                    pattern_label(locale, pattern).as_ref(),
+                                )
+                                .clicked()
+                            {
+                                edit.background = Some(ChatBackground::Pattern(pattern));
+                                changed = true;
+                            }
+                        }
+                        if ui
+                            .selectable_label(
+                                matches!(effective_bg, ChatBackground::Image(_)),
+                                image_text.as_ref(),
+                            )
+                            .clicked()
+                        {
+                            let scoped_existing = match &edit.background {
+                                Some(ChatBackground::Image(p)) if !p.as_os_str().is_empty() => {
+                                    Some(p.clone())
+                                }
+                                _ => None,
+                            };
+                            edit.background = Some(ChatBackground::Image(
+                                scoped_existing
+                                    .or_else(|| app.account().settings.wallpaper_image.clone())
+                                    .unwrap_or_default(),
+                            ));
+                            changed = true;
+                        }
+                    });
+                if chat_scope.is_some()
+                    && edit.background.is_some()
+                    && theme::soft_button(
+                        ui,
+                        &palette,
+                        None,
+                        &crate::i18n::gettext(locale, "Reset"),
+                        false,
+                    )
+                    .clicked()
+                {
+                    edit.background = None;
+                    changed = true;
+                }
+            });
+            if let ChatBackground::Solid(c) = &effective_bg {
                 let mut color = rgb(*c);
                 if ui.color_edit_button_srgba(&mut color).changed() {
-                    edit.background = ChatBackground::Solid(rgba(color));
+                    edit.background = Some(ChatBackground::Solid(rgba(color)));
                     changed = true;
                 }
             }
-            if matches!(effective.background, ChatBackground::Image(_)) {
+            if matches!(effective_bg, ChatBackground::Image(_)) {
+                let can_remove = match chat_scope {
+                    Some(_) => matches!(
+                        &edit.background,
+                        Some(ChatBackground::Image(p)) if !p.as_os_str().is_empty()
+                    ),
+                    None => app.account().settings.wallpaper_image.is_some(),
+                };
                 ui.horizontal(|ui| {
                     if theme::soft_button(
                         ui,
@@ -443,9 +530,14 @@ pub fn controls_with_scope(app: &mut App, ui: &mut Ui, scope: AppearanceScope<'_
                     )
                     .clicked()
                     {
-                        app.actions.push(Action::PickWallpaperImage);
+                        match chat_scope {
+                            Some(id) => app
+                                .actions
+                                .push(Action::PickChatWallpaperImage(id.to_owned())),
+                            None => app.actions.push(Action::PickWallpaperImage),
+                        }
                     }
-                    if app.account().settings.wallpaper_image.is_some()
+                    if can_remove
                         && theme::soft_button(
                             ui,
                             &palette,
@@ -455,7 +547,12 @@ pub fn controls_with_scope(app: &mut App, ui: &mut Ui, scope: AppearanceScope<'_
                         )
                         .clicked()
                     {
-                        app.actions.push(Action::RemoveWallpaperImage);
+                        match chat_scope {
+                            Some(id) => app
+                                .actions
+                                .push(Action::RemoveChatWallpaperImage(id.to_owned())),
+                            None => app.actions.push(Action::RemoveWallpaperImage),
+                        }
                     }
                 });
                 if app.settings.show_wallpaper {
@@ -611,7 +708,7 @@ mod tests {
             crate::paths::AppDirs::under(root.path()),
             crate::settings::Settings::default(),
         );
-        app.account_mut().settings.chat_appearance.density = ChatDensity::Spacious;
+        app.account_mut().settings.chat_appearance.density = Some(ChatDensity::Spacious);
         let chat_id: crate::model::ChatId = "15550001234@s.whatsapp.net".into();
         let chat = crate::model::Chat::new(chat_id.clone(), "Ada Lovelace".into());
         app.account_mut().chats.push(chat);
@@ -667,7 +764,7 @@ mod tests {
         crate::theme::install(&ctx);
 
         for density in ChatDensity::ALL {
-            app.account_mut().settings.chat_appearance.density = density;
+            app.account_mut().settings.chat_appearance.density = Some(density);
             let resolved =
                 Resolved::resolve(&app.palette, &app.account().settings.chat_appearance, None);
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -681,5 +778,40 @@ mod tests {
             });
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn per_chat_image_actions_are_scoped_to_the_selected_conversation() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = crate::app::App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            crate::settings::Settings::default(),
+        );
+        let chat_id: crate::model::ChatId = "15550009999@s.whatsapp.net".into();
+        app.account_mut().settings.chat_appearances.insert(
+            chat_id.clone(),
+            ChatAppearance {
+                background: Some(ChatBackground::Image(std::path::PathBuf::from(
+                    "/tmp/chat.png",
+                ))),
+                ..Default::default()
+            },
+        );
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            set_scope(ui, &chat_id, true);
+            controls_with_scope(
+                &mut app,
+                ui,
+                AppearanceScope::Conversation {
+                    id: &chat_id,
+                    title: "Bob",
+                },
+            );
+        });
+        out.textures_delta.clear();
+        assert_eq!(editing(&app, Some(&chat_id)).density, None);
+        assert_eq!(app.account().settings.wallpaper_image, None);
     }
 }

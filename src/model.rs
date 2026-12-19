@@ -3094,9 +3094,17 @@ pub enum Action {
     /// Turns the current call's camera on or off.
     SetCallCamera(bool),
     /// Accepts an incoming peer video-upgrade request with user consent.
-    AcceptVideoUpgrade,
+    AcceptVideoUpgrade {
+        account: Option<AccountId>,
+        call_generation: u64,
+        offer_id: u64,
+    },
     /// Declines an incoming peer video-upgrade request locally while keeping the voice call active.
-    DeclineVideoUpgrade,
+    DeclineVideoUpgrade {
+        account: Option<AccountId>,
+        call_generation: u64,
+        offer_id: u64,
+    },
     /// Cancels our own outgoing pending video-upgrade request while keeping the voice call active.
     CancelVideoUpgrade,
     /// Downgrades a 1:1 video call back to voice (separate from pausing local camera).
@@ -3754,12 +3762,17 @@ pub enum Action {
     ResetChatAppearance {
         chat: Option<String>,
     },
-    /// Asks for an image to use as the chat wallpaper.
+    /// Asks for an image to use as the account-wide chat wallpaper.
     PickWallpaperImage,
+    /// Asks for an image to use as one conversation's custom wallpaper.
+    PickChatWallpaperImage(String),
     /// Reactivates an already-stored custom wallpaper image without re-picking it.
     UseSavedWallpaperImage,
-    /// Goes back to the wallpaper colour and deletes the copied image.
+    /// Goes back to the wallpaper colour and deletes the copied account-wide image.
     RemoveWallpaperImage,
+    /// Removes one conversation's custom wallpaper image without touching
+    /// the account-wide image or other chats.
+    RemoveChatWallpaperImage(String),
     ReloadThemes,
     OpenThemesFolder,
     SettingsChanged,

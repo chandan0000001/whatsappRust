@@ -4,7 +4,7 @@ pkgver=@VERSION@
 pkgrel=@PKGREL@
 pkgdesc="Fast native WhatsApp client built with Rust and egui"
 arch=('x86_64' 'aarch64')
-url="https://github.com/chandan0000001/whatsappRust"
+url="https://github.com/chandanpersonal01/whatsappRust"
 license=('MIT' 'GPL-2.0-only')
 install="${pkgname}.install"
 # Nothing beyond libc is linked directly; winit and glutin dlopen these at
@@ -18,7 +18,7 @@ provides=('whatsappRust' 'fastsapp')
 conflicts=('whatsappRust' 'whatsappRust-git' 'fastsapp' 'fastsapp-bin' 'fastsapp-git')
 replaces=('fastsapp-bin')
 options=('!debug' '!strip')
-_repo="https://github.com/chandan0000001/whatsappRust"
+_repo="https://github.com/chandanpersonal01/whatsappRust"
 source_x86_64=("${_repo}/releases/download/v${pkgver}/whatsappRust-v${pkgver}-x86_64-unknown-linux-gnu.tar.gz")
 source_aarch64=("${_repo}/releases/download/v${pkgver}/whatsappRust-v${pkgver}-aarch64-unknown-linux-gnu.tar.gz")
 sha256sums_x86_64=('@AMD64_SHA256@')
@@ -36,8 +36,8 @@ package() {
   install -Dm644 "${dir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm644 "${dir}/THIRD-PARTY-NOTICES.md" "${pkgdir}/usr/share/licenses/${pkgname}/THIRD-PARTY-NOTICES.md"
   install -Dm644 "${dir}/README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
-  install -Dm644 "${dir}/packaging/applications/whatsappRust.desktop" \
-    "${pkgdir}/usr/share/applications/whatsappRust.desktop"
+  install -Dm644 "${dir}/packaging/applications/io.github.chandan0000001.whatsappRust.desktop" \
+    "${pkgdir}/usr/share/applications/io.github.chandan0000001.whatsappRust.desktop"
   install -Dm644 "${dir}/packaging/icons/whatsappRust.svg" \
     "${pkgdir}/usr/share/icons/hicolor/scalable/apps/whatsappRust.svg"
   # Releases predating theme integration remain valid packaging inputs.

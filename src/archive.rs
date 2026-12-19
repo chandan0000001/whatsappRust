@@ -1696,8 +1696,19 @@ impl Archive {
             "INSERT INTO contacts (id, full_name, first_name, push_name, saved)
              SELECT ?2, full_name, first_name, push_name, saved FROM contacts WHERE id = ?1
              ON CONFLICT(id) DO UPDATE SET
-                full_name = COALESCE(NULLIF(contacts.full_name, ''), NULLIF(excluded.full_name, '')),
-                first_name = COALESCE(NULLIF(contacts.first_name, ''), NULLIF(excluded.first_name, '')),
+                full_name = CASE
+                    WHEN (excluded.saved > contacts.saved AND NULLIF(excluded.full_name, '') IS NOT NULL)
+                        OR (NULLIF(contacts.full_name, '') IS NULL AND NULLIF(excluded.full_name, '') IS NOT NULL)
+                        THEN excluded.full_name
+                    ELSE contacts.full_name
+                END,
+                first_name = CASE
+                    WHEN (excluded.saved > contacts.saved AND NULLIF(excluded.full_name, '') IS NOT NULL)
+                        OR (NULLIF(contacts.full_name, '') IS NULL AND NULLIF(excluded.full_name, '') IS NOT NULL)
+                        THEN excluded.first_name
+                    WHEN NULLIF(contacts.full_name, '') IS NOT NULL THEN contacts.first_name
+                    ELSE COALESCE(NULLIF(contacts.first_name, ''), NULLIF(excluded.first_name, ''))
+                END,
                 push_name = COALESCE(NULLIF(contacts.push_name, ''), NULLIF(excluded.push_name, '')),
                 saved = MAX(contacts.saved, excluded.saved)",
             params![lid_chat, phone_chat],
@@ -2130,6 +2141,48 @@ impl Archive {
         Ok(())
     }
 
+    fn decode_message_row(chat: &str, row: &rusqlite::Row<'_>) -> Result<Message> {
+        let content: String = row.get(5)?;
+        let quoted: Option<String> = row.get(7)?;
+        let reactions: String = row.get(8)?;
+        let mentions: String = row.get(11)?;
+        Ok(Message {
+            id: row.get(0)?,
+            chat: chat.to_owned(),
+            sender: row.get(1)?,
+            sender_name: row.get(2)?,
+            from_me: row.get(3)?,
+            timestamp: row.get(4)?,
+            content: serde_json::from_str(&content).unwrap_or(Content::Unsupported {
+                what: "unreadable".into(),
+            }),
+            status: status_from_rank(row.get(6)?),
+            delivered_at: row.get(13)?,
+            read_at: row.get(14)?,
+            quoted: quoted.and_then(|quoted| serde_json::from_str(&quoted).ok()),
+            reactions: serde_json::from_str(&reactions).unwrap_or_default(),
+            history_order: row.get(15)?,
+            edited: row.get(9)?,
+            mentions: serde_json::from_str(&mentions).unwrap_or_default(),
+            forwarded: row.get(12)?,
+            thumbnail: row.get(10)?,
+        })
+    }
+
+    fn cursor_order_key(&self, chat: &str, id: &str) -> Result<Option<(i64, i64)>> {
+        if id.is_empty() {
+            return Ok(None);
+        }
+        self.connection
+            .query_row(
+                "SELECT COALESCE(history_order, 9223372036854775807), rowid
+                 FROM messages WHERE chat = ?1 AND id = ?2",
+                params![chat, id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+    }
+
     /// Returns up to `limit` messages before an optional timestamp/id boundary,
     /// in ascending order.
     pub fn messages(
@@ -2138,45 +2191,52 @@ impl Archive {
         before: Option<(i64, &str)>,
         limit: usize,
     ) -> Result<Vec<Message>> {
-        let mut statement = self.connection.prepare(
-            "SELECT id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, thumbnail, mentions, forwarded, delivered_at, read_at, history_order
-             FROM messages
-             WHERE chat = ?1 AND (timestamp < ?2 OR (timestamp = ?2 AND (COALESCE(history_order, 9223372036854775807), rowid) <
-                 (SELECT COALESCE(history_order, 9223372036854775807), rowid
-                  FROM messages WHERE chat = ?1 AND id = ?3)))
-             ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC
-             LIMIT ?4",
-        )?;
-        let (before_time, before_id) = before.unwrap_or((i64::MAX, ""));
-        let rows =
-            statement.query_map(params![chat, before_time, before_id, limit as i64], |row| {
-                let content: String = row.get(5)?;
-                let quoted: Option<String> = row.get(7)?;
-                let reactions: String = row.get(8)?;
-                let mentions: String = row.get(11)?;
-                Ok(Message {
-                    id: row.get(0)?,
-                    chat: chat.to_owned(),
-                    sender: row.get(1)?,
-                    sender_name: row.get(2)?,
-                    from_me: row.get(3)?,
-                    timestamp: row.get(4)?,
-                    content: serde_json::from_str(&content).unwrap_or(Content::Unsupported {
-                        what: "unreadable".into(),
-                    }),
-                    status: status_from_rank(row.get(6)?),
-                    delivered_at: row.get(13)?,
-                    read_at: row.get(14)?,
-                    quoted: quoted.and_then(|quoted| serde_json::from_str(&quoted).ok()),
-                    reactions: serde_json::from_str(&reactions).unwrap_or_default(),
-                    history_order: row.get(15)?,
-                    edited: row.get(9)?,
-                    mentions: serde_json::from_str(&mentions).unwrap_or_default(),
-                    forwarded: row.get(12)?,
-                    thumbnail: row.get(10)?,
-                })
-            })?;
-        let mut messages: Vec<Message> = rows.collect::<Result<_>>()?;
+        let mut messages = match before {
+            None => {
+                let mut statement = self.connection.prepare(
+                    "SELECT id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, thumbnail, mentions, forwarded, delivered_at, read_at, history_order
+                     FROM messages
+                     WHERE chat = ?1
+                     ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC
+                     LIMIT ?2",
+                )?;
+                let rows = statement.query_map(params![chat, limit as i64], |row| {
+                    Self::decode_message_row(chat, row)
+                })?;
+                rows.collect::<Result<Vec<_>>>()?
+            }
+            Some((before_time, before_id)) => {
+                if let Some((order, rowid)) = self.cursor_order_key(chat, before_id)? {
+                    let mut statement = self.connection.prepare(
+                        "SELECT id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, thumbnail, mentions, forwarded, delivered_at, read_at, history_order
+                         FROM messages
+                         WHERE chat = ?1 AND (timestamp < ?2 OR (timestamp = ?2 AND (COALESCE(history_order, 9223372036854775807), rowid) < (?3, ?4)))
+                         ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC
+                         LIMIT ?5",
+                    )?;
+                    let rows = statement.query_map(
+                        params![chat, before_time, order, rowid, limit as i64],
+                        |row| Self::decode_message_row(chat, row),
+                    )?;
+                    rows.collect::<Result<Vec<_>>>()?
+                } else {
+                    // Cursor row was deleted; include surviving same-timestamp rows so no
+                    // siblings at that timestamp are skipped with a NULL subquery comparison.
+                    let mut statement = self.connection.prepare(
+                        "SELECT id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, thumbnail, mentions, forwarded, delivered_at, read_at, history_order
+                         FROM messages
+                         WHERE chat = ?1 AND timestamp <= ?2
+                         ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC
+                         LIMIT ?3",
+                    )?;
+                    let rows = statement
+                        .query_map(params![chat, before_time, limit as i64], |row| {
+                            Self::decode_message_row(chat, row)
+                        })?;
+                    rows.collect::<Result<Vec<_>>>()?
+                }
+            }
+        };
         messages.reverse();
         Ok(messages)
     }
@@ -2193,45 +2253,52 @@ impl Archive {
         after: Option<(i64, &str)>,
         limit: usize,
     ) -> Result<Vec<Message>> {
-        let mut statement = self.connection.prepare(
-            "SELECT id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, thumbnail, mentions, forwarded, delivered_at, read_at, history_order
-             FROM messages
-             WHERE chat = ?1 AND (timestamp > ?2 OR (timestamp = ?2 AND (COALESCE(history_order, 9223372036854775807), rowid) >
-                 (SELECT COALESCE(history_order, 9223372036854775807), rowid
-                  FROM messages WHERE chat = ?1 AND id = ?3)))
-             ORDER BY timestamp ASC, COALESCE(history_order, 9223372036854775807) ASC, rowid ASC
-             LIMIT ?4",
-        )?;
-        let (after_time, after_id) = after.unwrap_or((i64::MIN, ""));
-        let rows =
-            statement.query_map(params![chat, after_time, after_id, limit as i64], |row| {
-                let content: String = row.get(5)?;
-                let quoted: Option<String> = row.get(7)?;
-                let reactions: String = row.get(8)?;
-                let mentions: String = row.get(11)?;
-                Ok(Message {
-                    id: row.get(0)?,
-                    chat: chat.to_owned(),
-                    sender: row.get(1)?,
-                    sender_name: row.get(2)?,
-                    from_me: row.get(3)?,
-                    timestamp: row.get(4)?,
-                    content: serde_json::from_str(&content).unwrap_or(Content::Unsupported {
-                        what: "unreadable".into(),
-                    }),
-                    status: status_from_rank(row.get(6)?),
-                    delivered_at: row.get(13)?,
-                    read_at: row.get(14)?,
-                    quoted: quoted.and_then(|quoted| serde_json::from_str(&quoted).ok()),
-                    reactions: serde_json::from_str(&reactions).unwrap_or_default(),
-                    history_order: row.get(15)?,
-                    edited: row.get(9)?,
-                    mentions: serde_json::from_str(&mentions).unwrap_or_default(),
-                    forwarded: row.get(12)?,
-                    thumbnail: row.get(10)?,
-                })
-            })?;
-        rows.collect()
+        match after {
+            None => {
+                let mut statement = self.connection.prepare(
+                    "SELECT id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, thumbnail, mentions, forwarded, delivered_at, read_at, history_order
+                     FROM messages
+                     WHERE chat = ?1
+                     ORDER BY timestamp ASC, COALESCE(history_order, 9223372036854775807) ASC, rowid ASC
+                     LIMIT ?2",
+                )?;
+                let rows = statement.query_map(params![chat, limit as i64], |row| {
+                    Self::decode_message_row(chat, row)
+                })?;
+                rows.collect()
+            }
+            Some((after_time, after_id)) => {
+                if let Some((order, rowid)) = self.cursor_order_key(chat, after_id)? {
+                    let mut statement = self.connection.prepare(
+                        "SELECT id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, thumbnail, mentions, forwarded, delivered_at, read_at, history_order
+                         FROM messages
+                         WHERE chat = ?1 AND (timestamp > ?2 OR (timestamp = ?2 AND (COALESCE(history_order, 9223372036854775807), rowid) > (?3, ?4)))
+                         ORDER BY timestamp ASC, COALESCE(history_order, 9223372036854775807) ASC, rowid ASC
+                         LIMIT ?5",
+                    )?;
+                    let rows = statement.query_map(
+                        params![chat, after_time, order, rowid, limit as i64],
+                        |row| Self::decode_message_row(chat, row),
+                    )?;
+                    rows.collect()
+                } else {
+                    // Cursor row was deleted; fall back to `timestamp >= after_time` so same-second
+                    // surviving neighbors are still paged cleanly instead of returning empty/complete.
+                    let mut statement = self.connection.prepare(
+                        "SELECT id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, thumbnail, mentions, forwarded, delivered_at, read_at, history_order
+                         FROM messages
+                         WHERE chat = ?1 AND timestamp >= ?2
+                         ORDER BY timestamp ASC, COALESCE(history_order, 9223372036854775807) ASC, rowid ASC
+                         LIMIT ?3",
+                    )?;
+                    let rows = statement
+                        .query_map(params![chat, after_time, limit as i64], |row| {
+                            Self::decode_message_row(chat, row)
+                        })?;
+                    rows.collect()
+                }
+            }
+        }
     }
 
     /// Searches one chat, optionally inside a Unix-second range (`from`
@@ -6573,6 +6640,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn merge_lid_keeps_full_and_first_name_from_same_contact() {
+        let archive = Archive::in_memory().expect("opens");
+        archive
+            .upsert_contact(&Contact {
+                id: "1555000999@s.whatsapp.net".into(),
+                full_name: Some("Alice".into()),
+                first_name: None,
+                push_name: None,
+                saved: true,
+            })
+            .unwrap();
+        archive
+            .upsert_contact(&Contact {
+                id: "999999@lid".into(),
+                full_name: Some("Old Alias".into()),
+                first_name: Some("WrongFirst".into()),
+                push_name: Some("Pushy".into()),
+                saved: false,
+            })
+            .unwrap();
+        archive.put_lid("999999", "1555000999").unwrap();
+        let merged = archive
+            .contact("1555000999@s.whatsapp.net")
+            .unwrap()
+            .expect("merged contact");
+        assert_eq!(merged.full_name.as_deref(), Some("Alice"));
+        assert_eq!(
+            merged.first_name, None,
+            "merge must not pair phone full_name with LID first_name"
+        );
+        assert_eq!(merged.push_name.as_deref(), Some("Pushy"));
+    }
+
+    #[test]
     fn statuses_only_move_forward() {
         let archive = Archive::in_memory().expect("opens");
         let chat = "1@s.whatsapp.net";
@@ -8644,5 +8745,37 @@ mod media_path_tests {
             .query_row("SELECT COUNT(*) FROM community_subgroups", [], |r| r.get(0))
             .unwrap();
         assert_eq!(remaining_subgroups, 0);
+    }
+
+    #[test]
+    fn messages_after_and_before_survive_deleted_cursor_row_at_tied_timestamp() {
+        let archive = Archive::in_memory().unwrap();
+        let chat = "peer@s.whatsapp.net";
+        archive.ensure_chat(chat, "Peer").unwrap();
+        for (idx, id) in ["t1", "t2", "t3", "t4"].iter().enumerate() {
+            let mut m = super::tests::message(chat, id, 1_700_000_000, false);
+            m.history_order = Some(idx as i64 + 1);
+            archive.insert_message(&m, None).unwrap();
+        }
+        // Delete cursor `t2` while `t1`, `t3`, `t4` share the exact same timestamp.
+        archive.delete_message(chat, "t2").unwrap();
+
+        let after = archive
+            .messages_after(chat, Some((1_700_000_000, "t2")), 10)
+            .unwrap();
+        let after_ids: Vec<&str> = after.iter().map(|m| m.id.as_str()).collect();
+        assert!(
+            after_ids.contains(&"t3") && after_ids.contains(&"t4"),
+            "deleted cursor must not drop same-timestamp newer rows: {after_ids:?}"
+        );
+
+        let before = archive
+            .messages(chat, Some((1_700_000_000, "t2")), 10)
+            .unwrap();
+        let before_ids: Vec<&str> = before.iter().map(|m| m.id.as_str()).collect();
+        assert!(
+            before_ids.contains(&"t1"),
+            "deleted cursor must not drop same-timestamp older rows: {before_ids:?}"
+        );
     }
 }

@@ -331,7 +331,7 @@ impl App {
         if !update.remote_video || other_account {
             self.call_remote_frame = None;
         }
-        if !update.camera_on || other_account {
+        if (!update.camera_on && !update.screen_sharing) || other_account {
             self.call_local_frame = None;
         }
         // Likewise a member whose video stopped, or who left: their tile goes back to their photo.
@@ -705,8 +705,38 @@ impl App {
             Action::StartCall(chat) => self.place_call(chat, false),
             Action::StartVideoCall(chat) => self.place_call(chat, true),
             Action::SetCallCamera(on) => self.send_call_command(Command::SetCallCamera(on)),
-            Action::AcceptVideoUpgrade => self.send_call_command(Command::AcceptVideoUpgrade),
-            Action::DeclineVideoUpgrade => self.send_call_command(Command::DeclineVideoUpgrade),
+            Action::AcceptVideoUpgrade {
+                account,
+                call_generation,
+                offer_id,
+            } => {
+                if account.as_ref() == self.call_account.as_ref()
+                    && self.call.as_ref().is_some_and(|call| {
+                        call.generation == call_generation && call.video_offer == Some(offer_id)
+                    })
+                {
+                    self.send_call_command(Command::AcceptVideoUpgrade {
+                        call_generation,
+                        offer_id,
+                    });
+                }
+            }
+            Action::DeclineVideoUpgrade {
+                account,
+                call_generation,
+                offer_id,
+            } => {
+                if account.as_ref() == self.call_account.as_ref()
+                    && self.call.as_ref().is_some_and(|call| {
+                        call.generation == call_generation && call.video_offer == Some(offer_id)
+                    })
+                {
+                    self.send_call_command(Command::DeclineVideoUpgrade {
+                        call_generation,
+                        offer_id,
+                    });
+                }
+            }
             Action::CancelVideoUpgrade => self.send_call_command(Command::CancelVideoUpgrade),
             Action::DowngradeToVoice => self.send_call_command(Command::DowngradeToVoice),
             Action::SetCallScreenShare(on) => {
@@ -857,7 +887,7 @@ mod tests {
             speaker_muted: false,
             remote_video: false,
             remote_screen_sharing: false,
-            video_requested: false,
+            video_offer: None,
             video_upgrade: None,
             outcome: None,
             peer_audio: None,
@@ -1645,5 +1675,69 @@ mod tests {
         app.handle_call_update(ended(7, CallOutcome::Answered));
         assert!(!app.call_live());
         assert!(!app.call_surface_hidden);
+    }
+
+    #[test]
+    fn video_upgrade_approval_must_match_active_account_generation_and_offer() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, mut commands) = app(directory.path());
+        let ctx = egui::Context::default();
+        let account = app.account().id.clone();
+
+        let mut active = update(7, CallPhase::Active);
+        active.video_offer = Some(3);
+        app.handle_call_update(active);
+
+        // Wrong account, wrong generation, and superseded/wrong offer are dropped before backend.
+        app.apply(
+            Action::AcceptVideoUpgrade {
+                account: Some(AccountId::parse("2").unwrap()),
+                call_generation: 7,
+                offer_id: 3,
+            },
+            &ctx,
+        );
+        app.apply(
+            Action::AcceptVideoUpgrade {
+                account: Some(account.clone()),
+                call_generation: 6,
+                offer_id: 3,
+            },
+            &ctx,
+        );
+        app.apply(
+            Action::AcceptVideoUpgrade {
+                account: Some(account.clone()),
+                call_generation: 7,
+                offer_id: 2,
+            },
+            &ctx,
+        );
+        app.apply(
+            Action::DeclineVideoUpgrade {
+                account: Some(account.clone()),
+                call_generation: 7,
+                offer_id: 2,
+            },
+            &ctx,
+        );
+        assert!(sent(&mut commands).is_empty());
+
+        // Exact account + call generation + offer id dispatches to backend.
+        app.apply(
+            Action::AcceptVideoUpgrade {
+                account: Some(account),
+                call_generation: 7,
+                offer_id: 3,
+            },
+            &ctx,
+        );
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [Command::AcceptVideoUpgrade {
+                call_generation: 7,
+                offer_id: 3
+            }]
+        ));
     }
 }

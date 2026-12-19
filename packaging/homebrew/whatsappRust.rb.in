@@ -1,11 +1,11 @@
-cask "whatsappRust" do
+cask "whatsapprust" do
   version "@VERSION@"
   sha256 "@MACOS_SHA256@"
 
-  url "https://github.com/chandan0000001/whatsappRust/releases/download/v#{version}/whatsappRust-v#{version}-macos-universal.dmg"
+  url "https://github.com/chandanpersonal01/whatsappRust/releases/download/v#{version}/whatsappRust-v#{version}-macos-universal.dmg"
   name "whatsappRust"
   desc "Native WhatsApp client"
-  homepage "https://github.com/chandan0000001/whatsappRust"
+  homepage "https://github.com/chandanpersonal01/whatsappRust"
 
   livecheck do
     url :url

@@ -8,7 +8,11 @@ name: CI
 # required `policy` check lives in policy.yml so it still reports on them.
 on:
   push:
-    branches: [main]
+    # integration/stable is this fork's actual default branch and
+    # gets the full matrix below (the matrix conditions key off
+    # the event not being pull_request, which a default-branch
+    # push satisfies). main stays as a legacy mirror trigger.
+    branches: [main, integration/stable]
     paths-ignore:
       - docs/**
       - '**.md'
@@ -105,18 +109,18 @@ jobs:
         if: runner.os == 'macOS'
         timeout-minutes: 3
         run: |
-          target/debug/zapfast --demo --demo-shot "$RUNNER_TEMP/zapfast-content.png" --demo-shot-delay 8000 &
+          target/debug/whatsappRust --demo --demo-shot "$RUNNER_TEMP/whatsappRust-content.png" --demo-shot-delay 8000 &
           demo_pid=$!
           sleep 6
-          screencapture -x "$RUNNER_TEMP/zapfast-window.png" || true
+          screencapture -x "$RUNNER_TEMP/whatsappRust-window.png" || true
           wait "$demo_pid"
-          test -s "$RUNNER_TEMP/zapfast-content.png"
+          test -s "$RUNNER_TEMP/whatsappRust-content.png"
       - name: macOS preview
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v7
         with:
           name: macos-preview
-          path: ${{ runner.temp }}/zapfast-*.png
+          path: ${{ runner.temp }}/whatsappRust-*.png
 
   # Linux releases build in Debian 12 for its older glibc (release.yml).
   # Building here too catches a dependency that needs newer system
@@ -126,7 +130,10 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     container: debian:12
-    timeout-minutes: 45
+    # 45 minutes timed out mid-compile in dispatch run 50430005700
+    # on a contended runner (annotation: exceeded maximum execution
+    # time); the same job passed in 13-18 minutes when uncontended.
+    timeout-minutes: 90
     steps:
       - name: GUI build dependencies
         run: |

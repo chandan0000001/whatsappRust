@@ -91,7 +91,7 @@ pub(crate) struct ConvertedGif {
 pub(crate) enum LocalGifError {
     Io(String),
     NotGif,
-    FileTooLarge,
+    FileTooLarge(u64),
     DimensionsTooLarge,
     TooManyFrames,
     DurationTooLong,
@@ -114,6 +114,38 @@ pub(crate) fn is_gif_path(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
 }
 
+async fn acquire_conversion_permits(
+    src_w: u32,
+    src_h: u32,
+    cancel: &AtomicBool,
+) -> Result<
+    (
+        tokio::sync::SemaphorePermit<'static>,
+        tokio::sync::SemaphorePermit<'static>,
+    ),
+    LocalGifError,
+> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(LocalGifError::Cancelled);
+    }
+    let weight = conversion_weight_mib(src_w, src_h);
+    let slot_permit = tokio::time::timeout(CONVERSION_TIMEOUT, slot_semaphore().acquire())
+        .await
+        .map_err(|_| LocalGifError::TimedOut)?
+        .map_err(|_| LocalGifError::Cancelled)?;
+    let weight_permit = tokio::time::timeout(
+        CONVERSION_TIMEOUT,
+        conversion_semaphore().acquire_many(weight),
+    )
+    .await
+    .map_err(|_| LocalGifError::TimedOut)?
+    .map_err(|_| LocalGifError::Cancelled)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(LocalGifError::Cancelled);
+    }
+    Ok((slot_permit, weight_permit))
+}
+
 /// Validates and converts an on-disk GIF under memory-weighted admission control.
 pub(crate) async fn convert_file_to_mp4(
     path: &Path,
@@ -127,32 +159,47 @@ pub(crate) async fn convert_file_to_mp4(
     // concurrency weight reflects the actual canvas size.
     let meta = std::fs::metadata(path).map_err(|error| LocalGifError::Io(error.to_string()))?;
     if meta.len() > MAX_INPUT_BYTES {
-        return Err(LocalGifError::FileTooLarge);
+        return Err(LocalGifError::FileTooLarge(meta.len()));
     }
     let (src_w, src_h) = {
         let file = File::open(path).map_err(|error| LocalGifError::Io(error.to_string()))?;
         let mut reader = BufReader::new(file);
         validate_gif_header(&mut reader, meta.len())?
     };
-    let weight = conversion_weight_mib(src_w, src_h);
-
-    let _slot_permit = tokio::time::timeout(CONVERSION_TIMEOUT, slot_semaphore().acquire())
-        .await
-        .map_err(|_| LocalGifError::TimedOut)?
-        .map_err(|_| LocalGifError::Cancelled)?;
-    let _weight_permit = tokio::time::timeout(
-        CONVERSION_TIMEOUT,
-        conversion_semaphore().acquire_many(weight),
-    )
-    .await
-    .map_err(|_| LocalGifError::TimedOut)?
-    .map_err(|_| LocalGifError::Cancelled)?;
+    let (_slot_permit, _weight_permit) = acquire_conversion_permits(src_w, src_h, &cancel).await?;
 
     let path = path.to_path_buf();
     let temp_dir = temp_dir.to_path_buf();
     let deadline = Instant::now() + CONVERSION_TIMEOUT;
     tokio::task::spawn_blocking(move || {
         convert_file_blocking(&path, &temp_dir, &cancel, Some(deadline))
+    })
+    .await
+    .map_err(|error| LocalGifError::Encode(error.to_string()))?
+}
+
+/// Validates and converts in-memory GIF bytes under the same memory-weighted
+/// admission control used for file conversions.
+pub(crate) async fn convert_bytes_to_mp4_admitted(
+    bytes: Vec<u8>,
+    temp_dir: std::path::PathBuf,
+    cancel: std::sync::Arc<AtomicBool>,
+) -> Result<ConvertedGif, LocalGifError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(LocalGifError::Cancelled);
+    }
+    if bytes.len() as u64 > MAX_INPUT_BYTES {
+        return Err(LocalGifError::FileTooLarge(bytes.len() as u64));
+    }
+    let (src_w, src_h) = {
+        let mut cursor = Cursor::new(bytes.as_slice());
+        validate_gif_header(&mut cursor, bytes.len() as u64)?
+    };
+    let (_slot_permit, _weight_permit) = acquire_conversion_permits(src_w, src_h, &cancel).await?;
+
+    let deadline = Instant::now() + CONVERSION_TIMEOUT;
+    tokio::task::spawn_blocking(move || {
+        convert_bytes_to_mp4(&bytes, &temp_dir, &cancel, Some(deadline))
     })
     .await
     .map_err(|error| LocalGifError::Encode(error.to_string()))?
@@ -169,7 +216,7 @@ fn convert_file_blocking(
     }
     let meta = std::fs::metadata(path).map_err(|error| LocalGifError::Io(error.to_string()))?;
     if meta.len() > MAX_INPUT_BYTES {
-        return Err(LocalGifError::FileTooLarge);
+        return Err(LocalGifError::FileTooLarge(meta.len()));
     }
     let file = File::open(path).map_err(|error| LocalGifError::Io(error.to_string()))?;
     convert_reader_to_mp4(BufReader::new(file), meta.len(), temp_dir, cancel, deadline)
@@ -183,7 +230,7 @@ pub(crate) fn convert_bytes_to_mp4(
     deadline: Option<Instant>,
 ) -> Result<ConvertedGif, LocalGifError> {
     if bytes.len() as u64 > MAX_INPUT_BYTES {
-        return Err(LocalGifError::FileTooLarge);
+        return Err(LocalGifError::FileTooLarge(bytes.len() as u64));
     }
     convert_reader_to_mp4(
         Cursor::new(bytes),
@@ -212,7 +259,7 @@ fn validate_gif_header<R: Read + Seek>(
         return Err(LocalGifError::NotGif);
     }
     if len > MAX_INPUT_BYTES {
-        return Err(LocalGifError::FileTooLarge);
+        return Err(LocalGifError::FileTooLarge(len));
     }
     let mut header = [0u8; 10];
     reader
@@ -535,7 +582,7 @@ pub(crate) fn convert_reader_to_mp4<R: BufRead + Seek>(
         let delay_ms = if num == 0 {
             100
         } else {
-            (num / den.max(1)).clamp(20, 5000)
+            (num / den.max(1)).max(20)
         };
         if Duration::from_millis(total_ms.saturating_add(u64::from(delay_ms))) > MAX_DURATION {
             return Err(LocalGifError::DurationTooLong);
@@ -598,6 +645,7 @@ pub(crate) fn convert_reader_to_mp4<R: BufRead + Seek>(
     if frame_count == 0 || !track_added {
         return Err(LocalGifError::Decode("GIF contains no frames".to_owned()));
     }
+    check_active(cancel, deadline)?;
 
     mp4.write_end()
         .map_err(|error| LocalGifError::Encode(error.to_string()))?;
@@ -611,8 +659,10 @@ pub(crate) fn convert_reader_to_mp4<R: BufRead + Seek>(
     if temp_peak_bytes > MAX_OUTPUT_BYTES {
         return Err(LocalGifError::OutputTooLarge);
     }
+    check_active(cancel, deadline)?;
     let mp4_bytes =
         std::fs::read(&temp_path).map_err(|error| LocalGifError::Io(error.to_string()))?;
+    check_active(cancel, deadline)?;
     drop(temp_file);
 
     Ok(ConvertedGif {
@@ -790,6 +840,18 @@ mod tests {
             convert_bytes_to_mp4(&too_long, temp_dir.path(), &cancel, None).unwrap_err(),
             LocalGifError::DurationTooLong
         );
+
+        // Delays > 5000ms are preserved (not capped at 5s), so 4x10s rejects (>30s)
+        // and 2x10s preserves 20s duration.
+        let forty_sec = make_synthetic_gif(32, 32, &[10_000; 4], false);
+        assert_eq!(
+            convert_bytes_to_mp4(&forty_sec, temp_dir.path(), &cancel, None).unwrap_err(),
+            LocalGifError::DurationTooLong
+        );
+        let twenty_sec = make_synthetic_gif(32, 32, &[10_000; 2], false);
+        let converted_twenty =
+            convert_bytes_to_mp4(&twenty_sec, temp_dir.path(), &cancel, None).unwrap();
+        assert_eq!(converted_twenty.duration_seconds, 20);
 
         // No leftover temp files after errors.
         assert_eq!(std::fs::read_dir(temp_dir.path()).unwrap().count(), 0);
