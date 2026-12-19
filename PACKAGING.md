@@ -280,3 +280,108 @@ validation installs the package and records anything else it needs. Later
 releases can reuse the same command or `wingetcreate update crmne.ZapFast`;
 change the templates here when the description or installers change, so the
 next submission keeps them.
+
+## Fork CI/CD and controlled releases (Phase 27)
+
+Canonical repository: `https://github.com/chandanpersonal01/whatsappRust`
+(transferred from `chandan0000001/whatsappRust` in Phase 26D; the
+application identifier `io.github.chandan0000001.whatsappRust` is unchanged
+everywhere by design). Default branch: `integration/stable`. Recovery work
+lands on `fix/security-and-data-integrity` and reaches the default branch
+only through PR #1 or its successors. Never push to `crmne/zapfast`.
+
+### Pull request checks (`.github/workflows/ci.yml`, `packaging.yml`, `flatpak.yml`, `policy.yml`)
+
+Pull requests run Linux-only by design, to save hosted runner minutes:
+Ubuntu quality (format, clippy with all features, rustdoc, advisory audit),
+the full test suite on Ubuntu, Nix x86_64-linux, plus the packaging
+workflow's configuration validation, real Windows installer test
+(`windows-installer` job on `windows-latest`), user installer test, and the
+Flatpak source build. Documentation-only changes skip the build jobs through
+`paths-ignore`; the required `policy` check lives in `policy.yml` and still
+reports on those changes.
+
+### Default branch and manual full matrix
+
+Pushes to `integration/stable` (and legacy `main`) trigger the full matrix:
+Ubuntu, macOS and Windows tests, Debian 12 compile, Windows ARM64 compile,
+and Nix on x86_64-linux, aarch64-linux and aarch64-darwin. The same matrix
+runs on demand without any push:
+
+```sh
+gh workflow run ci.yml --repo chandanpersonal01/whatsappRust --ref fix/security-and-data-integrity
+```
+
+Skipped jobs in a PR run (Debian 12, Windows ARM64, macOS, Windows) are
+skipped by the workflow's own conditions, not failures. Their evidence comes
+from default-branch pushes and manual dispatches.
+
+### Packaging safety
+
+External publishing is off everywhere until the fork owns verified
+destinations and credentials: `packaging.yml`'s `workflow_call.publish`
+defaults to false, `release.yml` passes `publish: false` explicitly, and the
+dispatch input defaults to false. No AUR, Homebrew, COPR or hosted
+apt/dnf/pacman destination is published to, and `native-packages.yaml` still
+names upstream destinations for those gated paths. PR packaging runs
+validate configuration only (no fixture download): upstream's published
+v0.13.1 assets are named `zapfast-*` and can never satisfy this fork's
+`whatsappRust-*` asset names, which is exactly the 404 seen in run
+50354100500. The Windows installer job still builds and installs a real MSI
+on a Windows runner, and the user installer test runs on Linux.
+
+### Release dry run (no publishing)
+
+```sh
+gh workflow run release.yml --repo chandanpersonal01/whatsappRust --ref fix/security-and-data-integrity -f version=0.22.1
+```
+
+The version must equal `Cargo.toml`'s version (with or without the `v`
+prefix). A dry run executes the same cross-platform builds, packaging,
+attestations and artifact uploads as a real release, writes per-job
+`SHA256SUMS` files next to the archives, and verifies the macOS bundle
+structurally instead of notarization. The publish and packaging jobs are
+skipped: no GitHub Release is created and nothing is published anywhere.
+Artifacts expire with the repository's normal Actions retention (90 days by
+default). Verify a dry run by downloading an artifact and running
+`sha256sum -c SHA256SUMS` inside it.
+
+### Real release (separate, explicit action)
+
+1. Merge the recovery branch into `integration/stable` through the PR.
+2. Bump `version` in `Cargo.toml`, write `packaging/release-notes/vX.Y.Z.md`,
+   update the Flatpak metainfo release list and docs version files, run the
+   full checks, and push `integration/stable`.
+3. Tag `vX.Y.Z` on a commit already reachable from `integration/stable`.
+   The `release-source` job enforces this against the repository's actual
+   default branch (`github.event.repository.default_branch`), never a
+   hardcoded branch name, and the build jobs re-check tag against
+   `Cargo.toml`.
+4. The tag run builds Linux (Debian 12 containers), Windows (x64 and ARM64;
+   MSI per user via WiX) and a universal macOS app and DMG, builds the
+   Flatpak bundle from the same Linux binary, attests every package, and the
+   publish job signs the update manifest and creates the GitHub Release
+   (draft for prerelease tags). The packaging job then builds native packages
+   with `publish: false`.
+5. Verify every asset link in the published release and the checksum file
+   before announcing. Signing is optional until the fork owns its own
+   credentials: without the `windows-signing` environment variables Windows
+   builds stay unsigned, and without the complete Apple secret set the macOS
+   build stays unsigned and unnotarized. Never invent identities.
+
+### Troubleshooting
+
+- "The job was not started because your account is locked due to a billing
+  issue": the billing account that owns the repository, not the code. Public
+  repositories on a healthy Free organization do not hit this; see the
+  Phase 26D report for the diagnosis history ($0 owed on the original
+  account).
+- "The job was not acquired by Runner of type hosted" on macOS jobs: GitHub
+  Mac runner capacity. Rerun the failed jobs; nothing needs fixing in the
+  repository.
+- Packaging download 404 for a fixture release: expected on PRs by design
+  since Phase 27 (no version is passed). A real release passes its tag.
+- `paths` XDG test failures on macOS/Windows: fixed in `e1d78f0` by gating
+  the assertions to the platforms that read XDG directories.
+- Windows demo focus-test panics: fixed in `a917dd9` by waiting for the
+  staged-file inspection thread instead of assuming three settle frames.
