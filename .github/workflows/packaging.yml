@@ -2,7 +2,8 @@ name: Packaging
 
 on:
   push:
-    branches: [main, master]
+    # integration/stable is the fork's actual default branch.
+    branches: [main, master, integration/stable]
     paths: [native-packages.yaml, packaging/**, contrib/omarchy/**, .github/workflows/packaging.yml, .github/workflows/release.yml]
   pull_request:
     paths: [native-packages.yaml, packaging/**, contrib/omarchy/**, .github/workflows/packaging.yml, .github/workflows/release.yml]
@@ -21,9 +22,12 @@ on:
       version:
         required: true
         type: string
+      # Publishing stays off unless a caller explicitly opts in.
+      # The fork has no verified publishing destinations or
+      # credentials yet (Phase 27), and release.yml passes false.
       publish:
         type: boolean
-        default: true
+        default: false
     secrets:
       AUR_SSH_KEY:
         required: false

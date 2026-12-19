@@ -1,31 +1,56 @@
 name: Release
 
+# Two entry points, one pipeline:
+# - push of a v* tag: the real controlled release. The publish job
+#   creates the GitHub Release; the packaging job then runs with
+#   publish: false (no external publishing until the fork owns
+#   verified destinations and credentials).
+# - manual workflow_dispatch with a version: a dry run. Same
+#   builds, packaging, attestations and uploaded Actions artifacts
+#   (plus SHA256SUMS), but the publish and packaging jobs are
+#   skipped, so nothing is released or published anywhere.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Dry-run release version matching Cargo.toml, with or without the v prefix (for example 0.22.1). Builds and uploads test artifacts only; never creates a release."
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  # Single source for the release tag used in artifact names:
+  # the dispatch input normalized to carry its v prefix, or the
+  # pushed tag name on tag pushes.
+  RELEASE_TAG: ${{ (inputs.version && !startsWith(inputs.version, 'v') && format('v{0}', inputs.version)) || inputs.version || github.ref_name }}
   # Baked into the binary by settings.rs; releases built without the
   # secret simply ship keyless and the picker asks for one.
   ZAPFAST_GIPHY_KEY: ${{ secrets.ZAPFAST_GIPHY_KEY || secrets.FASTSAPP_GIPHY_KEY }}
 
 jobs:
   release-source:
-    name: tag is on main
+    name: tag is on the default branch
     runs-on: ubuntu-latest
+    env:
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Require the release commit on main
+      - name: Require the release commit on the default branch
         run: |
-          git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
-            echo "Release tags must point to a commit already on origin/main." >&2
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "Dry run on the dispatched ref: skipping the default-branch ancestor gate (a real tag must still pass it)."
+            exit 0
+          fi
+          git fetch --no-tags origin "refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH"
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/$DEFAULT_BRANCH"; then
+            echo "Release tags must point to a commit already on origin/$DEFAULT_BRANCH." >&2
             exit 1
           fi
 
@@ -87,7 +112,7 @@ jobs:
         shell: bash
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          test "$GITHUB_REF_NAME" = "v$version"
+          test "$RELEASE_TAG" = "v$version"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -125,7 +150,7 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          name="whatsappRust-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          name="whatsappRust-${RELEASE_TAG}-${{ matrix.target }}"
           mkdir -p "dist/$name"
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp "target/${{ matrix.target }}/release/whatsappRust.exe" "dist/$name/"
@@ -162,12 +187,22 @@ jobs:
           Copy-Item "target\$target\release\whatsappRust.exe", README.md, LICENSE, THIRD-PARTY-NOTICES.md, `
             packaging\windows\whatsapprust-installer.txt $payload
           $packageTarget = if ($target.StartsWith("aarch64")) { "windows-arm64" } else { "windows-amd64" }
-          $version = $env:GITHUB_REF_NAME.TrimStart("v")
+          $version = $env:RELEASE_TAG.TrimStart("v")
           native-packages build --version $version --target $packageTarget `
             --defer-recipes --output "$env:RUNNER_TEMP\windows-packages"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item "$env:RUNNER_TEMP\windows-packages\packages\$packageTarget\msi\*.msi" dist\
           Remove-Item -Recurse $payload
+      # Dry runs upload Actions artifacts only, so record checksums
+      # over this job's archives for later verification. Real tag
+      # releases additionally get the signed manifest in publish.
+      - name: Write SHA256SUMS (dry run)
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          cd dist
+          ls *.tar.gz *.zip *.msi 2>/dev/null | sort | xargs sha256sum > SHA256SUMS
+          cat SHA256SUMS
       - name: Attest release packages
         uses: crmne/native-packages/.github/actions/attest@76cc4b13f7d7cb02bfe69d520b90623bfe9c1f51 # v0.16.1
         with:
@@ -182,6 +217,7 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
             dist/*.msi
+            dist/SHA256SUMS
           if-no-files-found: error
 
   macos:
@@ -232,7 +268,7 @@ jobs:
 
       - name: App bundle
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${RELEASE_TAG#v}"
           mkdir -p dist/macos-input
           bash packaging/macos/bundle.sh universal/whatsappRust dist/macos-input/whatsappRust.app "$version"
           cp README.md LICENSE THIRD-PARTY-NOTICES.md dist/macos-input/
@@ -240,12 +276,23 @@ jobs:
       - name: Package, sign and notarize macOS app
         run: |
           native-packages build \
-            --version "${GITHUB_REF_NAME#v}" --target macos-universal --defer-recipes \
+            --version "${RELEASE_TAG#v}" --target macos-universal --defer-recipes \
             --output "$RUNNER_TEMP/macos-packages"
           cp "$RUNNER_TEMP/macos-packages/packages/macos-universal/dmg/"*.dmg dist/
 
       - name: Verify the notarized release app
-        run: bash packaging/macos/verify.sh "dist/whatsappRust-${GITHUB_REF_NAME}-macos-universal.dmg"
+        if: github.event_name != 'workflow_dispatch'
+        run: bash packaging/macos/verify.sh "dist/whatsappRust-${RELEASE_TAG}-macos-universal.dmg"
+      # verify.sh stapler-validates against Apple; a dry run has no
+      # notarization ticket to check, so it verifies the bundle
+      # structure itself instead of skipping verification entirely.
+      - name: Verify the dry-run app bundle
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          test -f "dist/whatsappRust-${RELEASE_TAG}-macos-universal.dmg"
+          hdiutil verify "dist/whatsappRust-${RELEASE_TAG}-macos-universal.dmg"
+          (cd dist && shasum -a 256 whatsappRust-${RELEASE_TAG}-macos-universal.dmg > SHA256SUMS)
+          cat dist/SHA256SUMS
 
       - name: Attest macOS package
         uses: crmne/native-packages/.github/actions/attest@76cc4b13f7d7cb02bfe69d520b90623bfe9c1f51 # v0.16.1
@@ -254,7 +301,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: macos-universal
-          path: dist/*.dmg
+          path: |
+            dist/*.dmg
+            dist/SHA256SUMS
           if-no-files-found: error
 
   # The Linux build packaged as a Flatpak bundle: the same binary, in the
@@ -279,14 +328,16 @@ jobs:
           path: dist
       - name: Unpack the Linux build
         run: |
-          tar xzf dist/whatsappRust-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz -C packaging/flatpak
-          mv packaging/flatpak/whatsappRust-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu packaging/flatpak/built
+          tar xzf "dist/whatsappRust-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz" -C packaging/flatpak
+          mv "packaging/flatpak/whatsappRust-${RELEASE_TAG}-x86_64-unknown-linux-gnu" packaging/flatpak/built
       - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
         with:
           manifest-path: packaging/flatpak/io.github.chandan0000001.whatsappRust.bundle.yml
-          bundle: whatsappRust-${{ github.ref_name }}-x86_64.flatpak
+          bundle: bundle.flatpak
           cache: false
           upload-artifact: false
+      - name: Name the bundle for the release tag
+        run: mv bundle.flatpak "whatsappRust-${RELEASE_TAG}-x86_64.flatpak"
       - name: Attest Flatpak bundle
         uses: crmne/native-packages/.github/actions/attest@76cc4b13f7d7cb02bfe69d520b90623bfe9c1f51 # v0.16.1
         with:
@@ -299,6 +350,9 @@ jobs:
 
   publish:
     name: GitHub release
+    # Dry runs stop at uploaded Actions artifacts: no release, no
+    # signing of the update manifest, no external publishing.
+    if: github.event_name != 'workflow_dispatch'
     needs: [build, macos, flatpak]
     runs-on: ubuntu-latest
     environment: release-signing
@@ -355,4 +409,7 @@ jobs:
     uses: ./.github/workflows/packaging.yml
     with:
       version: ${{ github.ref_name }}
+      # Explicitly off (Phase 27): the fork owns no verified
+      # publishing destinations or credentials yet.
+      publish: false
     secrets: inherit

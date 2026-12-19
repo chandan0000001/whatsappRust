@@ -8,7 +8,11 @@ name: CI
 # required `policy` check lives in policy.yml so it still reports on them.
 on:
   push:
-    branches: [main]
+    # integration/stable is this fork's actual default branch and
+    # gets the full matrix below (the matrix conditions key off
+    # the event not being pull_request, which a default-branch
+    # push satisfies). main stays as a legacy mirror trigger.
+    branches: [main, integration/stable]
     paths-ignore:
       - docs/**
       - '**.md'
